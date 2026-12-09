@@ -1,0 +1,19 @@
+{
+  "name": "@mysage/api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "mySage services API: one HTTP server exposing the fixed /v1 endpoints for every package.",
+  "type": "module",
+  "dependencies": {
+    "@mysage/approvals": "*",
+    "@mysage/client": "*",
+    "@mysage/contracts": "*",
+    "@mysage/doc-ai": "*",
+    "@mysage/microsoft-graph": "*",
+    "@mysage/mime": "*",
+    "@mysage/notify": "*",
+    "@mysage/smtp": "*",
+    "@mysage/store": "*",
+    "zod": "^4.6.7"
+  }
+}

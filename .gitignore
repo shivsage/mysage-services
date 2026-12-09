@@ -1,0 +1,8 @@
+node_modules/
+data/
+config/tenants.json
+.env
+*.log
+.DS_Store
+research_notes/
+reports/

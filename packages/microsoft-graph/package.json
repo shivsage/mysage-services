@@ -1,0 +1,7 @@
+{
+  "name": "@mysage/microsoft-graph",
+  "version": "1.0.0",
+  "description": "Microsoft 365 through Microsoft Graph: delegated sign-in, Outlook mail (list, MIME download, bill filter) and SharePoint/OneDrive files. No dependencies.",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" }
+}

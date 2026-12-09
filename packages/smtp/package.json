@@ -1,0 +1,7 @@
+{
+  "name": "@mysage/smtp",
+  "version": "1.0.0",
+  "description": "Small SMTP client: TLS (465) or STARTTLS (587), AUTH PLAIN, HTML + text, attachments, cc/bcc. No dependencies.",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" }
+}

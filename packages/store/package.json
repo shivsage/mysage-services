@@ -1,0 +1,7 @@
+{
+  "name": "@mysage/store",
+  "version": "1.0.0",
+  "description": "A tiny key-value store interface (collections of JSON records) with in-memory and JSON-file versions. Swap in Postgres later without touching callers.",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" }
+}

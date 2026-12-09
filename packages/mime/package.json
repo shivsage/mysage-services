@@ -1,0 +1,7 @@
+{
+  "name": "@mysage/mime",
+  "version": "1.0.0",
+  "description": "Reads a raw email (MIME): headers, text body (HTML turned into text), attachments, forwarded emails. No dependencies.",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" }
+}

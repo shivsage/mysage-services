@@ -1,0 +1,25 @@
+{
+  "name": "mysage-services",
+  "private": true,
+  "type": "module",
+  "description": "Reusable mySage services: email sending, approvals with email verification, invoice extraction, MIME parsing, Microsoft 365 mailbox and SharePoint files. Extracted from the SaaS-Recon portal.",
+  "workspaces": [
+    "packages/*",
+    "services/*"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node services/api/src/main.ts",
+    "dev": "node --watch services/api/src/main.ts",
+    "test": "node --test \"packages/*/test/*.test.ts\" \"services/*/test/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json",
+    "openapi": "node services/api/scripts/openapi.ts",
+    "tenant:add": "node services/api/scripts/add-tenant.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "~5.8.3"
+  }
+}

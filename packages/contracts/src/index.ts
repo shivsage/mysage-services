@@ -1,0 +1,296 @@
+// The v1 API contract of mySage services. Every endpoint's input and output is defined here once:
+// the API validates against these schemas, the client SDK is typed from them, and openapi.json is generated
+// from them. Changing a field in a way that breaks callers means a new version (/v2), never an edit here.
+import { z } from 'zod';
+
+export const API_VERSION = 'v1';
+
+// ---------- shared ----------
+export const ErrorCode = z.enum([
+  'unauthorized', 'forbidden', 'not_found', 'validation_failed', 'conflict', 'rate_limited',
+  'payload_too_large', 'not_configured', 'upstream_error', 'internal_error'
+]);
+export const ApiErrorBody = z.object({
+  error: z.object({
+    code: ErrorCode,
+    message: z.string(),
+    details: z.unknown().optional()
+  })
+}).meta({ id: 'ApiError' });
+
+export const Recipient = z.object({
+  email: z.email(),
+  name: z.string().trim().max(120).optional()
+}).meta({ id: 'Recipient' });
+
+export const FileContent = z.object({
+  name: z.string().trim().min(1).max(200),
+  content_type: z.string().max(120).optional(),
+  content_base64: z.string().min(1)
+}).meta({ id: 'FileContent' });
+
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
+
+// ---------- Notification: POST /v1/emails, GET /v1/emails/{id} ----------
+export const EmailTemplate = z.enum(['verification-code', 'approval-request', 'notice']);
+export const SendEmailRequest = z.object({
+  to: z.array(Recipient).min(1).max(50),
+  cc: z.array(Recipient).max(50).optional(),
+  bcc: z.array(Recipient).max(50).optional(),
+  reply_to: Recipient.optional(),
+  // Either a template (the service builds a branded email from `variables`) or your own subject and body.
+  template: EmailTemplate.optional(),
+  variables: z.record(z.string(), z.unknown()).optional(),
+  subject: z.string().trim().min(1).max(250).optional(),
+  html: z.string().max(1_000_000).optional(),
+  text: z.string().max(500_000).optional(),
+  attachments: z.array(FileContent).max(10).optional()
+}).refine((r) => r.template || (r.subject && (r.html || r.text)), {
+  message: 'Give a template, or a subject with html or text'
+}).meta({ id: 'SendEmailRequest' });
+
+export const EmailStatus = z.enum(['sent', 'failed', 'logged']); // logged = test transport, nothing left the server
+export const EmailRecord = z.object({
+  id: z.string(),
+  status: EmailStatus,
+  to: z.array(Recipient),
+  subject: z.string(),
+  message_id: z.string().optional(),
+  error: z.string().optional(),
+  created_at: z.string()
+}).meta({ id: 'EmailRecord' });
+
+// ---------- MIME: POST /v1/mime/parse ----------
+export const ParseEmailRequest = z.object({
+  raw_base64: z.string().min(1),
+  include_attachment_content: z.boolean().default(true)
+}).meta({ id: 'ParseEmailRequest' });
+export const ParsedAttachment = z.object({
+  filename: z.string(),
+  content_type: z.string(),
+  size: z.number().int(),
+  inline: z.boolean(),
+  content_base64: z.string().optional()
+}).meta({ id: 'ParsedAttachment' });
+export const ParsedEmail = z.object({
+  from: z.string(),
+  to: z.string(),
+  subject: z.string(),
+  date: z.string().nullable(),
+  message_id: z.string(),
+  text: z.string(),
+  attachments: z.array(ParsedAttachment)
+}).meta({ id: 'ParsedEmail' });
+
+// ---------- Document AI: POST /v1/extract/invoices ----------
+export const DEFAULT_BILLING_TYPES = ['Subscription', 'Usage-based', 'Fixed commitment', 'One-time'] as const;
+export const ExtractInvoicesRequest = z.object({
+  // What to read: an email (fields, or the raw MIME), and/or files such as PDF or image invoices.
+  email: z.object({
+    from: z.string().default(''),
+    to: z.string().default(''),
+    subject: z.string().default(''),
+    date: z.string().nullable().default(null),
+    text: z.string().default('')
+  }).optional(),
+  raw_email_base64: z.string().optional(),
+  files: z.array(FileContent).max(20).default([]),
+  // Hints that make the answers match your platform's own lists.
+  known_vendors: z.array(z.string().max(80)).max(300).default([]),
+  categories: z.array(z.string().max(60)).max(50).default(['Software and SaaS', 'Telecom', 'Utilities', 'Rent', 'Other']),
+  billing_types: z.array(z.string().max(40)).min(1).max(20).default([...DEFAULT_BILLING_TYPES]),
+  context: z.string().max(300).optional() // e.g. "the accounts mailbox of a company in India"
+}).refine((r) => r.email || r.raw_email_base64 || r.files.length > 0, {
+  message: 'Give an email, raw_email_base64 or at least one file'
+}).meta({ id: 'ExtractInvoicesRequest' });
+
+export const ExtractedInvoice = z.object({
+  source: z.enum(['file', 'email']),
+  source_name: z.string(),
+  vendor: z.string(),
+  amount: z.number().nullable(),
+  currency: z.string(),
+  invoice_number: z.string(),
+  invoice_date: z.string().nullable(), // YYYY-MM-DD
+  billing_period: z.string(),
+  billing_type: z.string().nullable(),
+  category: z.string(),
+  line_items: z.array(z.object({ description: z.string(), amount: z.string() })),
+  confidence: z.number().min(0).max(1),
+  notes: z.string()
+}).meta({ id: 'ExtractedInvoice' });
+export const ExtractInvoicesResponse = z.object({
+  model: z.string(),
+  is_invoice_email: z.boolean(),
+  summary: z.string(),
+  invoices: z.array(ExtractedInvoice),
+  files_read: z.array(z.string()),
+  files_skipped: z.array(z.object({ name: z.string(), reason: z.string() }))
+}).meta({ id: 'ExtractInvoicesResponse' });
+
+// ---------- Approvals: POST /v1/approvals, GET /v1/approvals/{id}, POST /v1/approvals/{id}/cancel ----------
+// The service emails the recipient one Verify button per item. They prove they own the address with a one-time
+// code, then pick a choice on a page the service hosts. The answer comes back by webhook and GET.
+export const ApprovalChoice = z.object({
+  value: z.string().regex(/^[a-z0-9_-]{1,32}$/),
+  label: z.string().trim().min(1).max(40),
+  tone: z.enum(['positive', 'negative', 'neutral']).default('neutral')
+}).meta({ id: 'ApprovalChoice' });
+export const DEFAULT_CHOICES = [
+  { value: 'accept', label: 'Accept', tone: 'positive' },
+  { value: 'reject', label: 'Reject', tone: 'negative' },
+  { value: 'not_mine', label: 'Not mine', tone: 'neutral' }
+] as const;
+export const ApprovalItem = z.object({
+  reference: z.string().trim().min(1).max(120), // your own id for the thing being approved, e.g. an invoice id
+  title: z.string().trim().min(1).max(120),     // e.g. vendor name
+  amount_text: z.string().max(40).optional(),   // shown as given, e.g. "₹14,160"
+  detail: z.string().max(200).optional(),       // e.g. "Subscription · Pro, 2 licences · monthly"
+  question: z.string().trim().min(1).max(120),  // e.g. "Still using this?"
+  note: z.string().max(300).optional()          // a note from the sender, shown in the email and on the page
+}).meta({ id: 'ApprovalItem' });
+export const CreateApprovalsRequest = z.object({
+  recipient: Recipient,
+  items: z.array(ApprovalItem).min(1).max(20),
+  choices: z.array(ApprovalChoice).min(2).max(5).default(DEFAULT_CHOICES.map((c) => ({ ...c }))),
+  email: z.object({
+    subject: z.string().trim().max(200).optional(),
+    heading: z.string().trim().max(120).optional(),
+    intro: z.string().trim().max(600).optional()
+  }).default({}),
+  allow_note: z.boolean().default(true),
+  expires_in_days: z.number().int().min(1).max(90).default(30),
+  callback_url: z.url().optional(),
+  metadata: z.record(z.string(), z.string().max(500)).optional()
+}).refine((r) => new Set(r.choices.map((c) => c.value)).size === r.choices.length, { message: 'Choice values must be different' })
+  .meta({ id: 'CreateApprovalsRequest' });
+
+export const ApprovalStatus = z.enum(['pending', 'answered', 'cancelled', 'expired']);
+export const Approval = z.object({
+  id: z.string(),
+  reference: z.string(),
+  status: ApprovalStatus,
+  recipient: Recipient,
+  item: ApprovalItem,
+  choices: z.array(ApprovalChoice),
+  answer: z.object({
+    value: z.string(),
+    label: z.string(),
+    note: z.string().optional(),
+    verified_email: z.string(),
+    answered_at: z.string()
+  }).nullable(),
+  url: z.string(), // the page the Verify button opens
+  metadata: z.record(z.string(), z.string()).optional(),
+  created_at: z.string(),
+  expires_at: z.string()
+}).meta({ id: 'Approval' });
+export const CreateApprovalsResponse = z.object({
+  approvals: z.array(Approval),
+  email: EmailRecord
+}).meta({ id: 'CreateApprovalsResponse' });
+
+// Webhook POSTed to callback_url. Header X-MySage-Signature: sha256=<hex HMAC of the raw body with your webhook secret>.
+export const ApprovalWebhook = z.object({
+  event: z.enum(['approval.answered']),
+  sent_at: z.string(),
+  approval: Approval
+}).meta({ id: 'ApprovalWebhook' });
+
+// ---------- Microsoft 365 mailbox: /v1/mailboxes/microsoft ----------
+export const MailboxStatus = z.object({
+  configured: z.boolean(),
+  connected: z.boolean(),
+  account: z.string(),
+  files_connected: z.boolean(),
+  problem: z.string()
+}).meta({ id: 'MailboxStatus' });
+export const ConnectMailboxRequest = z.object({
+  files: z.boolean().default(false), // also ask for SharePoint / OneDrive access (Files.ReadWrite.All)
+  return_url: z.url().optional()     // where the browser goes after signing in
+}).meta({ id: 'ConnectMailboxRequest' });
+export const ConnectMailboxResponse = z.object({ auth_url: z.string() }).meta({ id: 'ConnectMailboxResponse' });
+export const ListMessagesQuery = z.object({
+  since: isoDate,
+  max: z.coerce.number().int().min(1).max(200).default(50),
+  only_bills: z.enum(['true', 'false']).default('true').transform((v) => v === 'true')
+});
+export const MailboxMessage = z.object({
+  id: z.string(),          // Microsoft Graph immutable id, for GET .../messages/{id}
+  key: z.string(),         // short stable key, good for "already read?" checks
+  message_id: z.string(),  // the email's Message-ID header
+  received_at: z.string().nullable(),
+  subject: z.string(),
+  from: z.string(),
+  has_attachments: z.boolean()
+}).meta({ id: 'MailboxMessage' });
+export const ListMessagesResponse = z.object({
+  messages: z.array(MailboxMessage),
+  skipped_not_bills: z.number().int()
+}).meta({ id: 'ListMessagesResponse' });
+
+// ---------- Files (SharePoint / OneDrive): /v1/files ----------
+export const UploadFileRequest = z.object({
+  folder_link: z.string().max(2000).optional(), // a SharePoint folder link; omitted = the signed-in OneDrive
+  path: z.array(z.string().trim().min(1).max(120).regex(/^[^\\/:*?"<>|]+$/, 'No \\ / : * ? " < > | in folder names')).max(5).default([]),
+  file: FileContent
+}).meta({ id: 'UploadFileRequest' });
+export const StoredFile = z.object({
+  id: z.string(),
+  drive_id: z.string(),
+  name: z.string(),
+  size: z.number().int(),
+  link: z.string(),
+  folder_link: z.string(),
+  created_at: z.string().optional()
+}).meta({ id: 'StoredFile' });
+export const ListFilesQuery = z.object({
+  folder_link: z.string().max(2000).optional(),
+  path: z.string().max(600).default(''), // sub-folders joined with "/"
+});
+export const ListFilesResponse = z.object({ folder_link: z.string(), files: z.array(StoredFile) }).meta({ id: 'ListFilesResponse' });
+
+// ---------- types ----------
+export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
+export type Recipient = z.infer<typeof Recipient>;
+export type FileContent = z.infer<typeof FileContent>;
+export type SendEmailRequest = z.input<typeof SendEmailRequest>;
+export type EmailRecord = z.infer<typeof EmailRecord>;
+export type ParseEmailRequest = z.input<typeof ParseEmailRequest>;
+export type ParsedEmail = z.infer<typeof ParsedEmail>;
+export type ExtractInvoicesRequest = z.input<typeof ExtractInvoicesRequest>;
+export type ExtractedInvoice = z.infer<typeof ExtractedInvoice>;
+export type ExtractInvoicesResponse = z.infer<typeof ExtractInvoicesResponse>;
+export type ApprovalChoice = z.infer<typeof ApprovalChoice>;
+export type ApprovalItem = z.infer<typeof ApprovalItem>;
+export type CreateApprovalsRequest = z.input<typeof CreateApprovalsRequest>;
+export type Approval = z.infer<typeof Approval>;
+export type CreateApprovalsResponse = z.infer<typeof CreateApprovalsResponse>;
+export type ApprovalWebhook = z.infer<typeof ApprovalWebhook>;
+export type MailboxStatus = z.infer<typeof MailboxStatus>;
+export type ConnectMailboxRequest = z.input<typeof ConnectMailboxRequest>;
+export type ListMessagesQuery = z.input<typeof ListMessagesQuery>;
+export type MailboxMessage = z.infer<typeof MailboxMessage>;
+export type ListMessagesResponse = z.infer<typeof ListMessagesResponse>;
+export type UploadFileRequest = z.input<typeof UploadFileRequest>;
+export type StoredFile = z.infer<typeof StoredFile>;
+export type ListFilesQuery = z.input<typeof ListFilesQuery>;
+export type ListFilesResponse = z.infer<typeof ListFilesResponse>;
+
+// Every endpoint, for documentation and the OpenAPI file.
+export const ENDPOINTS = [
+  { method: 'post', path: '/v1/emails', summary: 'Send an email (template or your own content)', body: SendEmailRequest, response: EmailRecord, status: 201 },
+  { method: 'get', path: '/v1/emails/{id}', summary: 'Look up a sent email', response: EmailRecord, status: 200 },
+  { method: 'post', path: '/v1/mime/parse', summary: 'Parse a raw email (MIME) into text and attachments', body: ParseEmailRequest, response: ParsedEmail, status: 200 },
+  { method: 'post', path: '/v1/extract/invoices', summary: 'Read invoices from an email and/or files with AI', body: ExtractInvoicesRequest, response: ExtractInvoicesResponse, status: 200 },
+  { method: 'post', path: '/v1/approvals', summary: 'Ask someone to verify and answer one or more items by email', body: CreateApprovalsRequest, response: CreateApprovalsResponse, status: 201 },
+  { method: 'get', path: '/v1/approvals/{id}', summary: 'Look up an approval and its answer', response: Approval, status: 200 },
+  { method: 'post', path: '/v1/approvals/{id}/cancel', summary: 'Cancel a pending approval (its link stops working)', response: Approval, status: 200 },
+  { method: 'get', path: '/v1/mailboxes/microsoft', summary: 'Microsoft 365 connection status', response: MailboxStatus, status: 200 },
+  { method: 'post', path: '/v1/mailboxes/microsoft/connect', summary: 'Start the Microsoft 365 sign-in; open auth_url in a browser', body: ConnectMailboxRequest, response: ConnectMailboxResponse, status: 200 },
+  { method: 'get', path: '/v1/mailboxes/microsoft/messages', summary: 'List Inbox emails since a date (query: since, max, only_bills)', response: ListMessagesResponse, status: 200 },
+  { method: 'get', path: '/v1/mailboxes/microsoft/messages/{id}', summary: 'One email, parsed', response: ParsedEmail, status: 200 },
+  { method: 'post', path: '/v1/files', summary: 'Upload a file to SharePoint or OneDrive', body: UploadFileRequest, response: StoredFile, status: 201 },
+  { method: 'get', path: '/v1/files', summary: 'List the files in a SharePoint or OneDrive folder (query: folder_link, path)', response: ListFilesResponse, status: 200 },
+  { method: 'get', path: '/v1/files/{drive_id}/{id}/content', summary: 'Download a file (raw bytes)', status: 200 }
+] as const;

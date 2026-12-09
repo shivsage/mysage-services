@@ -1,0 +1,8 @@
+{
+  "name": "@mysage/approvals",
+  "version": "1.0.0",
+  "description": "Ask someone to answer by email: one-time-code verification, hosted answer pages, any set of choices, expiry and cancel.",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": { "@mysage/contracts": "*", "@mysage/store": "*", "@mysage/notify": "*" }
+}

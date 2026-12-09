@@ -1,0 +1,94 @@
+// The one way apps should call mySage services. Every method maps to one fixed /v1 endpoint, with types from
+// @mysage/contracts. Errors come back as MySageApiError with the API's code and message.
+import crypto from 'node:crypto';
+import type {
+  SendEmailRequest, EmailRecord, ParseEmailRequest, ParsedEmail, ExtractInvoicesRequest, ExtractInvoicesResponse,
+  CreateApprovalsRequest, CreateApprovalsResponse, Approval, ApprovalWebhook, MailboxStatus, ConnectMailboxRequest,
+  ListMessagesQuery, ListMessagesResponse, UploadFileRequest, StoredFile, ListFilesQuery, ListFilesResponse
+} from '@mysage/contracts';
+
+export interface ClientOptions {
+  baseUrl: string;            // e.g. https://services.mysage.example
+  apiKey: string;             // msk_… from the service admin
+  fetch?: typeof fetch;       // for tests
+  timeoutMs?: number;         // default 120 s (extraction can be slow)
+}
+
+export class MySageApiError extends Error {
+  status: number; code: string; details: unknown;
+  constructor(status: number, code: string, message: string, details?: unknown) {
+    super(message); this.name = 'MySageApiError'; this.status = status; this.code = code; this.details = details;
+  }
+}
+
+export function createClient(o: ClientOptions) {
+  const base = o.baseUrl.replace(/\/+$/, '');
+  const f = o.fetch || fetch;
+  const q = (p: Record<string, unknown>) => {
+    const s = new URLSearchParams();
+    for (const [k, v] of Object.entries(p)) if (v !== undefined && v !== null) s.set(k, String(v));
+    const t = s.toString(); return t ? '?' + t : '';
+  };
+  async function call<T>(method: string, path: string, body?: unknown, raw = false): Promise<T> {
+    let r: Response;
+    try {
+      r = await f(base + path, {
+        method, signal: AbortSignal.timeout(o.timeoutMs || 120_000),
+        headers: { authorization: 'Bearer ' + o.apiKey, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      });
+    } catch (e: any) { throw new MySageApiError(0, 'unreachable', 'Could not reach mySage services: ' + e.message); }
+    if (r.ok && raw) return Buffer.from(await r.arrayBuffer()) as T;
+    const b: any = await r.json().catch(() => null);
+    if (!r.ok) throw new MySageApiError(r.status, b?.error?.code || 'http_' + r.status, b?.error?.message || 'HTTP ' + r.status, b?.error?.details);
+    return b as T;
+  }
+  const id = encodeURIComponent;
+  return {
+    emails: {
+      send: (req: SendEmailRequest) => call<EmailRecord>('POST', '/v1/emails', req),
+      get: (emailId: string) => call<EmailRecord>('GET', '/v1/emails/' + id(emailId))
+    },
+    mime: {
+      parse: (req: ParseEmailRequest) => call<ParsedEmail>('POST', '/v1/mime/parse', req)
+    },
+    extract: {
+      invoices: (req: ExtractInvoicesRequest) => call<ExtractInvoicesResponse>('POST', '/v1/extract/invoices', req)
+    },
+    approvals: {
+      create: (req: CreateApprovalsRequest) => call<CreateApprovalsResponse>('POST', '/v1/approvals', req),
+      get: (approvalId: string) => call<Approval>('GET', '/v1/approvals/' + id(approvalId)),
+      cancel: (approvalId: string) => call<Approval>('POST', '/v1/approvals/' + id(approvalId) + '/cancel')
+    },
+    mailboxes: {
+      microsoft: {
+        status: () => call<MailboxStatus>('GET', '/v1/mailboxes/microsoft'),
+        connect: (req: ConnectMailboxRequest = {}) => call<{ auth_url: string }>('POST', '/v1/mailboxes/microsoft/connect', req),
+        listMessages: (query: ListMessagesQuery) => call<ListMessagesResponse>('GET', '/v1/mailboxes/microsoft/messages' + q(query)),
+        getMessage: (messageId: string) => call<ParsedEmail>('GET', '/v1/mailboxes/microsoft/messages/' + id(messageId))
+      }
+    },
+    files: {
+      upload: (req: UploadFileRequest) => call<StoredFile>('POST', '/v1/files', req),
+      list: (query: ListFilesQuery = {}) => call<ListFilesResponse>('GET', '/v1/files' + q(query)),
+      download: (driveId: string, fileId: string) => call<Buffer>('GET', '/v1/files/' + id(driveId) + '/' + id(fileId) + '/content', undefined, true)
+    }
+  };
+}
+export type MySageClient = ReturnType<typeof createClient>;
+
+/** Signs a webhook body (used by the service; exported so both sides agree). */
+export function signWebhook(secret: string, body: string): string {
+  return 'sha256=' + crypto.createHmac('sha256', secret).update(body).digest('hex');
+}
+/**
+ * Checks the X-MySage-Signature header of a webhook against the raw request body, and parses it.
+ * Returns null when the signature is wrong (answer 401 and ignore the request).
+ */
+export function verifyWebhook(secret: string, rawBody: string | Buffer, signature: string | undefined | null): ApprovalWebhook | null {
+  if (!signature) return null;
+  const want = Buffer.from(signWebhook(secret, rawBody.toString()));
+  const got = Buffer.from(String(signature));
+  if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) return null;
+  try { return JSON.parse(rawBody.toString()) as ApprovalWebhook; } catch { return null; }
+}

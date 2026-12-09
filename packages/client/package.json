@@ -1,0 +1,8 @@
+{
+  "name": "@mysage/client",
+  "version": "1.0.0",
+  "description": "Typed client for the mySage services API (v1), and webhook signature checking. Works in Node 18+ and modern browsers' server routes.",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": { "@mysage/contracts": "*" }
+}

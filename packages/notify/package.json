@@ -1,0 +1,8 @@
+{
+  "name": "@mysage/notify",
+  "version": "1.0.0",
+  "description": "Branded email templates (approval request, verification code, notice) and a mailer with SMTP and log transports.",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": { "@mysage/smtp": "*" }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "@mysage/doc-ai",
+  "version": "1.0.0",
+  "description": "Reads invoices and bills out of an email and its PDF/image attachments with Google Gemini, and returns clean, checked fields.",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" }
+}

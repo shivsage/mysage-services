@@ -1,0 +1,18 @@
+{
+  "tenants": [
+    {
+      "id": "saas-recon",
+      "name": "SaaS Recon",
+      "api_key_sha256": "replace-with-the-hash-printed-by-npm-run-tenant-add-000000000000",
+      "webhook_secret": "env:SAAS_RECON_WEBHOOK_SECRET",
+      "branding": { "product": "mySage", "product_suffix": "Recon Portal", "footer": "Sent by the finance team via mySage Recon." },
+      "email": {
+        "transport": "smtp",
+        "from": { "email": "finance-bot@example.com", "name": "mySage Recon" },
+        "smtp": { "host": "smtp.gmail.com", "port": 465, "user": "finance-bot@example.com", "pass": "env:SAAS_RECON_SMTP_PASS" }
+      },
+      "gemini": { "api_key": "env:GEMINI_API_KEY", "model": "", "thinking_level": "low" },
+      "microsoft": { "tenant_id": "organizations", "client_id": "00000000-0000-0000-0000-000000000000", "client_secret": "env:SAAS_RECON_MS_SECRET" }
+    }
+  ]
+}
