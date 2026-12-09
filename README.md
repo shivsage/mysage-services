@@ -28,8 +28,11 @@ Every `/v1` call needs `Authorization: Bearer msk_…`. Errors always have this 
 
 | Method | Path | What it does |
 |---|---|---|
-| POST | `/v1/emails` | Send an email: a template with `variables`, or your own `subject` with `html`/`text`; cc, bcc and attachments are allowed |
-| GET | `/v1/emails/{id}` | Look up a sent email |
+| POST | `/v1/emails` | Send (201) or schedule (202) an email: a template with `variables`, or your own `subject` with `html`/`text`. Optional fields: `from`, cc/bcc, attachments (including inline images), `stream`, `priority`, `headers`, `tags`, `metadata`, `scheduled_at`, `list_unsubscribe`, `in_reply_to`/`references`, and the `Idempotency-Key` header. See [docs/email-service-parameters.md](docs/email-service-parameters.md). |
+| GET | `/v1/emails/{id}` | Look up an email and its status |
+| POST | `/v1/emails/{id}/cancel` | Cancel a scheduled email |
+| GET / POST | `/v1/suppressions` | List the addresses this tenant must not email, or add one |
+| DELETE | `/v1/suppressions/{email}` | Allow emailing an address again |
 | POST | `/v1/mime/parse` | Raw email (base64) → headers, text, attachments |
 | POST | `/v1/extract/invoices` | An email (fields or raw) and/or PDF or image files → invoices |
 | POST | `/v1/approvals` | Email someone a Verify button per item; they confirm with a code, then answer |
@@ -78,7 +81,7 @@ npm install
 npm run tenant:add -- --id saas-recon --name "SaaS Recon" --from finance-bot@example.com
 #   prints the API key and webhook secret once
 npm start            # http://localhost:4000 (PORT, PUBLIC_URL, DATA_DIR, TENANTS_FILE)
-npm test             # 16 tests: packages and the API end to end, no network
+npm test             # 21 tests: packages and the API end to end, no network
 npm run typecheck
 npm run openapi      # writes openapi.json
 ```

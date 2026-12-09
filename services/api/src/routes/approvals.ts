@@ -3,9 +3,8 @@ import { CreateApprovalsRequest } from '@mysage/contracts';
 import { approvalRequestEmail } from '@mysage/notify';
 import { ApprovalError, publicApproval } from '@mysage/approvals';
 import { ApiError, route, type Route } from '../http.ts';
-import type { Services, StoredEmail } from '../services.ts';
-
-const publicEmail = ({ tenant_id: _t, ...r }: StoredEmail) => r;
+import type { Services } from '../services.ts';
+import { publicEmail } from '../email.ts';
 const mapErr = (e: unknown): never => {
   if (e instanceof ApprovalError) throw new ApiError(e.code, e.message);
   throw e;

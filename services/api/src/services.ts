@@ -3,11 +3,11 @@
 import crypto from 'node:crypto';
 import type { Store } from '@mysage/store';
 import { Mailer, verificationCodeEmail } from '@mysage/notify';
-import type { MailMessage, Address, MailAttachment } from '@mysage/smtp';
+import type { MailMessage, Address } from '@mysage/smtp';
 import { MicrosoftGraph, type TokenRecord } from '@mysage/microsoft-graph';
 import { ApprovalsEngine, publicApproval, type ApprovalRecord } from '@mysage/approvals';
 import { signWebhook } from '@mysage/client';
-import type { EmailRecord } from '@mysage/contracts';
+import { EmailService, type OutgoingEmail, type StoredEmail } from './email.ts';
 import { ApiError } from './http.ts';
 import type { Tenant, Tenants } from './tenants.ts';
 
@@ -18,20 +18,23 @@ export interface ServiceOptions {
   log?: (msg: string) => void;
   /** With the log transport, every email is handed here instead of being sent (default: printed to the log). */
   onMailLog?: (tenantId: string, m: MailMessage) => void;
+  schedulerIntervalMs?: number;                        // how often scheduled emails are checked; 0 = never (tests)
   webhookRetryDelaysMs?: number[];                     // default [5 s, 60 s, 10 min]
   fetch?: typeof fetch;                                // for webhooks; tests replace it
 }
 
-export interface StoredEmail extends EmailRecord { tenant_id: string }
+export type { StoredEmail } from './email.ts';
 
 export class Services {
   readonly o: ServiceOptions;
   readonly store: Store;
   readonly tenants: Tenants;
   readonly engine: ApprovalsEngine;
+  readonly emails: EmailService;
   private graphs = new Map<string, MicrosoftGraph>();
   constructor(o: ServiceOptions) {
     this.o = o; this.store = o.store; this.tenants = o.tenants;
+    this.emails = new EmailService({ store: o.store, mailer: (t) => this.mailer(t), tenant: (id) => this.tenants.get(id), log: (m) => this.log(m) });
     this.engine = new ApprovalsEngine({
       store: o.store,
       log: this.log,
@@ -64,20 +67,8 @@ export class Services {
     });
   }
 
-  /** Sends one email and keeps a record of it. Never throws for a failed send: the record says failed. */
-  async sendEmail(t: Tenant, m: { to: Address[]; cc?: Address[]; bcc?: Address[]; replyTo?: Address; subject: string; html?: string; text?: string; attachments?: MailAttachment[] }): Promise<StoredEmail> {
-    const mailer = this.mailer(t);
-    const rec: StoredEmail = { id: 'eml_' + crypto.randomBytes(12).toString('hex'), tenant_id: t.id, status: 'failed', to: m.to.map((a) => ({ email: a.email, ...(a.name ? { name: a.name } : {}) })), subject: m.subject, created_at: new Date().toISOString() };
-    try {
-      const d = await mailer.send(m);
-      rec.status = d.status; rec.message_id = d.messageId;
-    } catch (e: any) {
-      rec.error = e.message;
-      this.log('[' + t.id + '] email to ' + m.to.map((a) => a.email).join(', ') + ' failed: ' + e.message);
-    }
-    await this.store.put('emails', rec.id, rec);
-    return rec;
-  }
+  /** Sends one email now and keeps a record of it (same path as POST /v1/emails). Never throws for a failed send. */
+  sendEmail(t: Tenant, m: OutgoingEmail): Promise<StoredEmail> { return this.emails.send(t, m); }
 
   graph(t: Tenant): MicrosoftGraph {
     if (!t.microsoft) throw new ApiError('not_configured', 'Microsoft 365 is not set up for this tenant (microsoft in tenants.json)');

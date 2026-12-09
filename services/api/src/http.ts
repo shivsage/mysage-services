@@ -56,9 +56,11 @@ export interface Ctx {
   params: Record<string, string>;
   tenant: Tenant;
   json: <S extends z.ZodType>(schema: S, limitBytes?: number) => Promise<z.output<S>>;
+  /** Like json, and also the raw body text (for idempotency). */
+  jsonRaw: <S extends z.ZodType>(schema: S, limitBytes?: number) => Promise<{ data: z.output<S>; raw: string }>;
   query: <S extends z.ZodType>(schema: S) => z.output<S>;
 }
-export type Handler = (ctx: Ctx) => Promise<{ status: number; body: unknown } | void>;
+export type Handler = (ctx: Ctx) => Promise<{ status: number; body?: unknown; headers?: Record<string, string> } | void>;
 export interface Route { method: string; pattern: RegExp; keys: string[]; handler: Handler }
 
 /** route('GET', '/v1/emails/{id}', handler) */

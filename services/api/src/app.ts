@@ -1,6 +1,7 @@
 // The HTTP server: API-key auth, the /v1 routes, the hosted approval pages (/a/…) and the Microsoft callback.
 import http from 'node:http';
 import crypto from 'node:crypto';
+import type { z } from 'zod';
 import { createApprovalPages } from '@mysage/approvals';
 import { ApiError, DEFAULT_JSON_LIMIT, match, parse, readBody, sendError, sendJson, type Route } from './http.ts';
 import { Services, type ServiceOptions } from './services.ts';
@@ -38,20 +39,25 @@ export function createApp(o: ServiceOptions) {
     if (m === 'method') throw new ApiError('not_found', method + ' is not supported on ' + url.pathname);
     if (!m) throw new ApiError('not_found', 'No endpoint ' + method + ' ' + url.pathname);
 
+    const readJson = async <S extends z.ZodType>(schema: S, limit: number) => {
+      if (!/^application\/json\b/i.test(String(req.headers['content-type'] || '')) && Number(req.headers['content-length'] || 0) > 0) {
+        throw new ApiError('validation_failed', 'Send the body as JSON (content-type: application/json)');
+      }
+      const raw = (await readBody(req, limit)).toString('utf8');
+      let body: unknown = {};
+      if (raw.trim()) { try { body = JSON.parse(raw); } catch { throw new ApiError('validation_failed', 'The body is not valid JSON'); } }
+      return { data: parse(schema, body), raw };
+    };
     const out = await m.route.handler({
       req, res, url, params: m.params, tenant,
-      json: async (schema, limit = DEFAULT_JSON_LIMIT) => {
-        if (!/^application\/json\b/i.test(String(req.headers['content-type'] || '')) && Number(req.headers['content-length'] || 0) > 0) {
-          throw new ApiError('validation_failed', 'Send the body as JSON (content-type: application/json)');
-        }
-        const raw = (await readBody(req, limit)).toString('utf8');
-        let body: unknown = {};
-        if (raw.trim()) { try { body = JSON.parse(raw); } catch { throw new ApiError('validation_failed', 'The body is not valid JSON'); } }
-        return parse(schema, body);
-      },
+      json: async (schema, limit = DEFAULT_JSON_LIMIT) => (await readJson(schema, limit)).data,
+      jsonRaw: (schema, limit = DEFAULT_JSON_LIMIT) => readJson(schema, limit),
       query: (schema) => parse(schema, Object.fromEntries(url.searchParams))
     });
-    if (out) sendJson(res, out.status, out.body);
+    if (out) {
+      for (const [k, v] of Object.entries(out.headers || {})) res.setHeader(k, v);
+      if (out.body === undefined) { res.writeHead(out.status); res.end(); } else sendJson(res, out.status, out.body);
+    }
   }
 
   const server = http.createServer((req, res) => {
@@ -66,6 +72,8 @@ export function createApp(o: ServiceOptions) {
       if (process.env.LOG_REQUESTS === '1') s.log(req.method + ' ' + (req.url || '').split('?')[0] + ' ' + res.statusCode + ' ' + (Date.now() - started) + 'ms');
     });
   });
+  if (o.schedulerIntervalMs !== 0) s.emails.startScheduler(o.schedulerIntervalMs || 10_000);
+  server.on('close', () => s.emails.stopScheduler());
   server.requestTimeout = 5 * 60_000; // extraction of large files can take a while
   return { server, services: s };
 }

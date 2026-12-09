@@ -9,6 +9,7 @@
       "email": {
         "transport": "smtp",
         "from": { "email": "finance-bot@example.com", "name": "mySage Recon" },
+        "allowed_from": ["@billing.example.com"],
         "smtp": { "host": "smtp.gmail.com", "port": 465, "user": "finance-bot@example.com", "pass": "env:SAAS_RECON_SMTP_PASS" }
       },
       "gemini": { "api_key": "env:GEMINI_API_KEY", "model": "", "thinking_level": "low" },

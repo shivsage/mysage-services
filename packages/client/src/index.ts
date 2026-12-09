@@ -2,7 +2,7 @@
 // @mysage/contracts. Errors come back as MySageApiError with the API's code and message.
 import crypto from 'node:crypto';
 import type {
-  SendEmailRequest, EmailRecord, ParseEmailRequest, ParsedEmail, ExtractInvoicesRequest, ExtractInvoicesResponse,
+  SendEmailRequest, EmailRecord, Suppression, AddSuppressionRequest, ListSuppressionsResponse, ParseEmailRequest, ParsedEmail, ExtractInvoicesRequest, ExtractInvoicesResponse,
   CreateApprovalsRequest, CreateApprovalsResponse, Approval, ApprovalWebhook, MailboxStatus, ConnectMailboxRequest,
   ListMessagesQuery, ListMessagesResponse, UploadFileRequest, StoredFile, ListFilesQuery, ListFilesResponse
 } from '@mysage/contracts';
@@ -29,12 +29,12 @@ export function createClient(o: ClientOptions) {
     for (const [k, v] of Object.entries(p)) if (v !== undefined && v !== null) s.set(k, String(v));
     const t = s.toString(); return t ? '?' + t : '';
   };
-  async function call<T>(method: string, path: string, body?: unknown, raw = false): Promise<T> {
+  async function call<T>(method: string, path: string, body?: unknown, raw = false, extra: Record<string, string> = {}): Promise<T> {
     let r: Response;
     try {
       r = await f(base + path, {
         method, signal: AbortSignal.timeout(o.timeoutMs || 120_000),
-        headers: { authorization: 'Bearer ' + o.apiKey, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        headers: { authorization: 'Bearer ' + o.apiKey, ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...extra },
         body: body === undefined ? undefined : JSON.stringify(body)
       });
     } catch (e: any) { throw new MySageApiError(0, 'unreachable', 'Could not reach mySage services: ' + e.message); }
@@ -46,8 +46,16 @@ export function createClient(o: ClientOptions) {
   const id = encodeURIComponent;
   return {
     emails: {
-      send: (req: SendEmailRequest) => call<EmailRecord>('POST', '/v1/emails', req),
-      get: (emailId: string) => call<EmailRecord>('GET', '/v1/emails/' + id(emailId))
+      /** Sends (201) or schedules (202, with scheduled_at). Pass idempotencyKey to make retries safe for 24 hours. */
+      send: (req: SendEmailRequest, opts: { idempotencyKey?: string } = {}) =>
+        call<EmailRecord>('POST', '/v1/emails', req, false, opts.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : {}),
+      get: (emailId: string) => call<EmailRecord>('GET', '/v1/emails/' + id(emailId)),
+      cancel: (emailId: string) => call<EmailRecord>('POST', '/v1/emails/' + id(emailId) + '/cancel')
+    },
+    suppressions: {
+      list: (email?: string) => call<ListSuppressionsResponse>('GET', '/v1/suppressions' + q({ email })),
+      add: (req: AddSuppressionRequest) => call<Suppression>('POST', '/v1/suppressions', req),
+      remove: (email: string) => call<null>('DELETE', '/v1/suppressions/' + id(email))
     },
     mime: {
       parse: (req: ParseEmailRequest) => call<ParsedEmail>('POST', '/v1/mime/parse', req)

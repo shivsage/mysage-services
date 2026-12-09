@@ -13,7 +13,7 @@ export interface SmtpConfig {
   timeoutMs?: number; // default 30 s
 }
 export interface Address { email: string; name?: string }
-export interface MailAttachment { filename: string; contentType?: string; content: Buffer }
+export interface MailAttachment { filename: string; contentType?: string; content: Buffer; inline?: boolean; contentId?: string }
 export interface MailMessage {
   from: Address;
   to: Address[];
@@ -24,6 +24,11 @@ export interface MailMessage {
   text?: string;
   html?: string;
   attachments?: MailAttachment[];
+  headers?: Record<string, string>;   // extra headers, written as given (the caller checks names)
+  priority?: 'high' | 'normal' | 'low';
+  inReplyTo?: string;                 // <message-id>
+  references?: string[];
+  listUnsubscribe?: { url: string; mailto?: string; oneClick?: boolean };
 }
 export interface SendResult { messageId: string; accepted: string[] }
 
@@ -105,28 +110,35 @@ export function buildMessage(m: MailMessage): { raw: string; messageId: string }
   if (m.cc?.length) head.push('Cc: ' + m.cc.map(addr).join(', '));
   if (m.replyTo) head.push('Reply-To: ' + addr(m.replyTo));
   head.push('Subject: ' + word(clean(m.subject)), 'Date: ' + new Date().toUTCString().replace('GMT', '+0000'), 'Message-ID: ' + messageId, 'MIME-Version: 1.0');
-
-  const alt = boundary();
-  const body = [
-    '--' + alt, 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: base64', '', b64(Buffer.from(m.text || '', 'utf8')),
-    ...(m.html ? ['--' + alt, 'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: base64', '', b64(Buffer.from(m.html, 'utf8'))] : []),
-    '--' + alt + '--'
-  ];
-  let lines: string[];
-  if (m.attachments?.length) {
-    const mixed = boundary();
-    lines = [...head, 'Content-Type: multipart/mixed; boundary="' + mixed + '"', '',
-      '--' + mixed, 'Content-Type: multipart/alternative; boundary="' + alt + '"', '', ...body];
-    for (const a of m.attachments) {
-      const name = clean(a.filename) || 'attachment';
-      lines.push('--' + mixed, 'Content-Type: ' + (clean(a.contentType) || 'application/octet-stream'), 'Content-Transfer-Encoding: base64',
-        'Content-Disposition: attachment; ' + fileParam(name), '', b64(a.content));
-    }
-    lines.push('--' + mixed + '--', '');
-  } else {
-    lines = [...head, 'Content-Type: multipart/alternative; boundary="' + alt + '"', '', ...body, ''];
+  if (m.inReplyTo) head.push('In-Reply-To: ' + clean(m.inReplyTo));
+  if (m.references?.length) head.push('References: ' + m.references.map(clean).join(' '));
+  if (m.priority === 'high') head.push('Importance: high', 'X-Priority: 1');
+  if (m.priority === 'low') head.push('Importance: low', 'X-Priority: 5');
+  if (m.listUnsubscribe) { // RFC 2369 + RFC 8058 one-click
+    const u = m.listUnsubscribe;
+    head.push('List-Unsubscribe: <' + clean(u.url) + '>' + (u.mailto ? ', <mailto:' + clean(u.mailto) + '>' : ''));
+    if (u.oneClick !== false) head.push('List-Unsubscribe-Post: List-Unsubscribe=One-Click');
   }
-  return { raw: lines.join('\r\n'), messageId };
+  for (const [k, v] of Object.entries(m.headers || {})) if (/^[A-Za-z0-9-]+$/.test(k)) head.push(k + ': ' + clean(v));
+
+  // Structure: mixed( related( alternative(text, html), inline images ), attachments ); levels without parts are left out.
+  const part = (type: string, data: Buffer, extra: string[] = []) => ['Content-Type: ' + type, 'Content-Transfer-Encoding: base64', ...extra, '', b64(data)];
+  const multipart = (sub: string, parts: string[][]) => {
+    const b = boundary();
+    return ['Content-Type: multipart/' + sub + '; boundary="' + b + '"', '', ...parts.flatMap((p) => ['--' + b, ...p]), '--' + b + '--'];
+  };
+  let body: string[] = multipart('alternative', [
+    part('text/plain; charset=utf-8', Buffer.from(m.text || '', 'utf8')),
+    ...(m.html ? [part('text/html; charset=utf-8', Buffer.from(m.html, 'utf8'))] : [])
+  ]);
+  const file = (a: MailAttachment) => part(clean(a.contentType) || 'application/octet-stream', a.content,
+    [(a.inline ? 'Content-Disposition: inline; ' : 'Content-Disposition: attachment; ') + fileParam(clean(a.filename) || 'attachment'),
+      ...(a.contentId ? ['Content-ID: <' + clean(a.contentId).replace(/[<>]/g, '') + '>'] : [])]);
+  const inline = (m.attachments || []).filter((a) => a.inline && a.contentId);
+  const attached = (m.attachments || []).filter((a) => !(a.inline && a.contentId));
+  if (inline.length) body = multipart('related', [body, ...inline.map(file)]);
+  if (attached.length) body = multipart('mixed', [body, ...attached.map(file)]);
+  return { raw: [...head, ...body, ''].join('\r\n'), messageId };
 }
 
 /** Sends one message. Resolves with its Message-ID; rejects with an SmtpError that is safe to show to a user. */

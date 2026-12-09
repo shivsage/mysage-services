@@ -18,10 +18,11 @@ export function buildOpenApi(serverUrl = 'http://localhost:4000'): Record<string
       summary: e.summary,
       operationId: e.method + e.path.replace(/\/v1/, '').replace(/[{}]/g, '').split('/').filter(Boolean).map((x) => x[0].toUpperCase() + x.slice(1)).join(''),
       security: [{ apiKey: [] }],
-      ...(params.length ? { parameters: params } : {}),
+      ...(params.length || (e.method === 'post' && e.path === '/v1/emails') ? { parameters: [...params,
+        ...(e.path === '/v1/emails' ? [{ name: 'Idempotency-Key', in: 'header', required: false, description: 'Same key within 24 h returns the first result instead of sending again', schema: { type: 'string', maxLength: 256 } }] : [])] } : {}),
       ...('body' in e && e.body ? { requestBody: { required: true, content: { 'application/json': { schema: ref(e.body) } } } } : {}),
       responses: {
-        [String(e.status)]: 'response' in e && e.response
+        [String(e.status)]: e.status === 204 ? { description: 'Done (no content)' } : 'response' in e && e.response
           ? { description: 'OK', content: { 'application/json': { schema: ref(e.response) } } }
           : { description: 'File bytes', content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } } },
         default: errorResponse

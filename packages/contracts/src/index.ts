@@ -31,8 +31,30 @@ export const FileContent = z.object({
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
 
-// ---------- Notification: POST /v1/emails, GET /v1/emails/{id} ----------
+// ---------- Notification: POST /v1/emails, GET /v1/emails/{id}, POST /v1/emails/{id}/cancel ----------
+// Everything after `attachments` was added later and is optional, so callers written for the first version keep working.
+// Send the header "Idempotency-Key: <your id>" to make retries safe: the same key within 24 hours returns the first result.
 export const EmailTemplate = z.enum(['verification-code', 'approval-request', 'notice']);
+export const EmailStream = z.enum(['transactional', 'broadcast']); // broadcast = newsletters/announcements: needs list_unsubscribe
+export const EmailPriority = z.enum(['high', 'normal', 'low']);
+
+// Headers the service writes itself (or that have their own field) cannot be set through `headers`.
+const RESERVED_HEADERS = /^(from|sender|to|cc|bcc|reply-to|subject|date|message-id|mime-version|content-.*|in-reply-to|references|list-unsubscribe(-post)?|importance|priority|x-priority|dkim-signature|received|return-path|x-mysage-.*)$/i;
+export const EmailAttachment = FileContent.extend({
+  disposition: z.enum(['attachment', 'inline']).default('attachment'),
+  content_id: z.string().regex(/^[A-Za-z0-9._@-]{1,78}$/, 'Letters, digits, . _ @ - (max 78)').optional() // for <img src="cid:...">
+}).refine((a) => a.disposition !== 'inline' || !!a.content_id, { message: 'An inline attachment needs a content_id' })
+  .meta({ id: 'EmailAttachment' });
+export const EmailTag = z.object({
+  name: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'Letters, digits, _ and - (max 64)'),
+  value: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/, 'Letters, digits, _ and - (max 256)')
+}).meta({ id: 'EmailTag' });
+export const ListUnsubscribe = z.object({
+  url: z.url({ protocol: /^https$/ }).max(2000),   // must identify the recipient and list; answer POSTs without cookies or redirects
+  mailto: z.email().optional(),
+  one_click: z.boolean().default(true)              // adds List-Unsubscribe-Post (RFC 8058), required by Gmail/Yahoo for bulk mail
+}).meta({ id: 'ListUnsubscribe' });
+
 export const SendEmailRequest = z.object({
   to: z.array(Recipient).min(1).max(50),
   cc: z.array(Recipient).max(50).optional(),
@@ -44,12 +66,33 @@ export const SendEmailRequest = z.object({
   subject: z.string().trim().min(1).max(250).optional(),
   html: z.string().max(1_000_000).optional(),
   text: z.string().max(500_000).optional(),
-  attachments: z.array(FileContent).max(10).optional()
+  attachments: z.array(EmailAttachment).max(10).optional(),
+  // --- added in BOA-39 (all optional) ---
+  from: Recipient.optional(),                        // must be one of the tenant's allowed senders; default: the tenant's sender
+  stream: EmailStream.default('transactional'),
+  priority: EmailPriority.default('normal'),
+  headers: z.record(z.string().regex(/^X-[A-Za-z0-9-]{1,60}$/i, 'Custom headers must start with X-'), z.string().max(995)).optional()
+    .refine((h) => !h || Object.keys(h).length <= 20, { message: 'At most 20 headers' })
+    .refine((h) => !h || Object.keys(h).every((k) => !RESERVED_HEADERS.test(k)), { message: 'X-MySage-* headers are reserved' }),
+  tags: z.array(EmailTag).max(10).optional(),         // for filtering and statistics; no personal data
+  metadata: z.record(z.string().regex(/^[A-Za-z0-9_.-]{1,40}$/), z.string().max(500)).optional()
+    .refine((m) => !m || Object.keys(m).length <= 20, { message: 'At most 20 metadata keys' }), // echoed back on the record
+  scheduled_at: z.iso.datetime({ offset: true }).optional(), // send later: up to 30 days ahead
+  list_unsubscribe: ListUnsubscribe.optional(),
+  in_reply_to: z.string().regex(/^<[^<>\s]{3,250}>$/, 'A Message-ID in angle brackets').optional(), // threading
+  references: z.array(z.string().regex(/^<[^<>\s]{3,250}>$/)).max(20).optional()
 }).refine((r) => r.template || (r.subject && (r.html || r.text)), {
   message: 'Give a template, or a subject with html or text'
+}).refine((r) => r.to.length + (r.cc?.length || 0) + (r.bcc?.length || 0) <= 50, {
+  message: 'At most 50 recipients in to, cc and bcc together (the limit of SES, Postmark and Resend)', path: ['to']
+}).refine((r) => r.stream !== 'broadcast' || !!r.list_unsubscribe, {
+  message: 'Broadcast emails need list_unsubscribe', path: ['list_unsubscribe']
+}).refine((r) => !r.scheduled_at || (Date.parse(r.scheduled_at) <= Date.now() + 30 * 86400_000), {
+  message: 'scheduled_at can be at most 30 days ahead', path: ['scheduled_at']
 }).meta({ id: 'SendEmailRequest' });
 
-export const EmailStatus = z.enum(['sent', 'failed', 'logged']); // logged = test transport, nothing left the server
+// logged = test transport, nothing left the server; suppressed = not sent because every recipient is on the suppression list
+export const EmailStatus = z.enum(['scheduled', 'sent', 'failed', 'logged', 'cancelled', 'suppressed']);
 export const EmailRecord = z.object({
   id: z.string(),
   status: EmailStatus,
@@ -57,8 +100,32 @@ export const EmailRecord = z.object({
   subject: z.string(),
   message_id: z.string().optional(),
   error: z.string().optional(),
-  created_at: z.string()
+  created_at: z.string(),
+  stream: EmailStream.optional(),
+  scheduled_at: z.string().optional(),
+  sent_at: z.string().optional(),
+  suppressed: z.array(z.string()).optional(),          // recipients left out because they are suppressed
+  tags: z.array(EmailTag).optional(),
+  metadata: z.record(z.string(), z.string()).optional()
 }).meta({ id: 'EmailRecord' });
+
+// ---------- Suppressions: /v1/suppressions ----------
+// Addresses this tenant must not email: added by hand, or automatically after a hard bounce, complaint or unsubscribe.
+export const SuppressionReason = z.enum(['manual', 'hard_bounce', 'complaint', 'unsubscribe']);
+export const Suppression = z.object({
+  email: z.string(),
+  reason: SuppressionReason,
+  stream: z.enum(['all', 'transactional', 'broadcast']),
+  note: z.string().optional(),
+  created_at: z.string()
+}).meta({ id: 'Suppression' });
+export const AddSuppressionRequest = z.object({
+  email: z.email(),
+  reason: SuppressionReason.default('manual'),
+  stream: z.enum(['all', 'transactional', 'broadcast']).default('all'),
+  note: z.string().max(200).optional()
+}).meta({ id: 'AddSuppressionRequest' });
+export const ListSuppressionsResponse = z.object({ suppressions: z.array(Suppression) }).meta({ id: 'ListSuppressionsResponse' });
 
 // ---------- MIME: POST /v1/mime/parse ----------
 export const ParseEmailRequest = z.object({
@@ -256,6 +323,9 @@ export type Recipient = z.infer<typeof Recipient>;
 export type FileContent = z.infer<typeof FileContent>;
 export type SendEmailRequest = z.input<typeof SendEmailRequest>;
 export type EmailRecord = z.infer<typeof EmailRecord>;
+export type Suppression = z.infer<typeof Suppression>;
+export type AddSuppressionRequest = z.input<typeof AddSuppressionRequest>;
+export type ListSuppressionsResponse = z.infer<typeof ListSuppressionsResponse>;
 export type ParseEmailRequest = z.input<typeof ParseEmailRequest>;
 export type ParsedEmail = z.infer<typeof ParsedEmail>;
 export type ExtractInvoicesRequest = z.input<typeof ExtractInvoicesRequest>;
@@ -279,8 +349,12 @@ export type ListFilesResponse = z.infer<typeof ListFilesResponse>;
 
 // Every endpoint, for documentation and the OpenAPI file.
 export const ENDPOINTS = [
-  { method: 'post', path: '/v1/emails', summary: 'Send an email (template or your own content)', body: SendEmailRequest, response: EmailRecord, status: 201 },
+  { method: 'post', path: '/v1/emails', summary: 'Send or schedule an email (template or your own content). Optional Idempotency-Key header.', body: SendEmailRequest, response: EmailRecord, status: 201 },
   { method: 'get', path: '/v1/emails/{id}', summary: 'Look up a sent email', response: EmailRecord, status: 200 },
+  { method: 'post', path: '/v1/emails/{id}/cancel', summary: 'Cancel a scheduled email', response: EmailRecord, status: 200 },
+  { method: 'get', path: '/v1/suppressions', summary: 'List suppressed addresses (query: email)', response: ListSuppressionsResponse, status: 200 },
+  { method: 'post', path: '/v1/suppressions', summary: 'Stop emailing an address', body: AddSuppressionRequest, response: Suppression, status: 201 },
+  { method: 'delete', path: '/v1/suppressions/{email}', summary: 'Allow emailing an address again', status: 204 },
   { method: 'post', path: '/v1/mime/parse', summary: 'Parse a raw email (MIME) into text and attachments', body: ParseEmailRequest, response: ParsedEmail, status: 200 },
   { method: 'post', path: '/v1/extract/invoices', summary: 'Read invoices from an email and/or files with AI', body: ExtractInvoicesRequest, response: ExtractInvoicesResponse, status: 200 },
   { method: 'post', path: '/v1/approvals', summary: 'Ask someone to verify and answer one or more items by email', body: CreateApprovalsRequest, response: CreateApprovalsResponse, status: 201 },

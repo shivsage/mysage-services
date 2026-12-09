@@ -24,6 +24,7 @@ export const TenantConfig = z.object({
   email: z.object({
     transport: z.enum(['smtp', 'log']).default('log'),
     from: z.object({ email: z.email(), name: z.string().optional() }),
+    allowed_from: z.array(z.string().regex(/^(@[a-z0-9.-]+\.[a-z]{2,}|[^@\s]+@[a-z0-9.-]+\.[a-z]{2,})$/i, 'an address or "@domain"')).default([]), // other senders this tenant may use
     smtp: z.object({ host: z.string().default('smtp.gmail.com'), port: z.number().int().default(465), secure: z.boolean().optional(), user: z.string(), pass: secret }).optional()
   }).refine((e) => e.transport !== 'smtp' || !!e.smtp, { message: 'transport "smtp" needs smtp settings' }).optional(),
   gemini: z.object({ api_key: secret, model: z.string().optional(), thinking_level: z.string().optional(), api_base: z.string().optional(), timeout_ms: z.number().optional() }).optional(),
