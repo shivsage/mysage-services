@@ -2,7 +2,7 @@
 // @mysage/contracts. Errors come back as MySageApiError with the API's code and message.
 import crypto from 'node:crypto';
 import type {
-  SendEmailRequest, EmailRecord, Suppression, AddSuppressionRequest, ListSuppressionsResponse, ParseEmailRequest, ParsedEmail, ExtractInvoicesRequest, ExtractInvoicesResponse,
+  SendEmailRequest, EmailRecord, Suppression, AddSuppressionRequest, ListSuppressionsResponse, ParseEmailRequest, ParsedEmail, ExtractInvoicesRequest, ExtractInvoicesResponse, ExtractDocumentsRequest, ExtractDocumentsResponse,
   CreateApprovalsRequest, CreateApprovalsResponse, Approval, ApprovalWebhook, MailboxStatus, ConnectMailboxRequest,
   ListMessagesQuery, ListMessagesResponse, UploadFileRequest, StoredFile, ListFilesQuery, ListFilesResponse
 } from '@mysage/contracts';
@@ -61,7 +61,8 @@ export function createClient(o: ClientOptions) {
       parse: (req: ParseEmailRequest) => call<ParsedEmail>('POST', '/v1/mime/parse', req)
     },
     extract: {
-      invoices: (req: ExtractInvoicesRequest) => call<ExtractInvoicesResponse>('POST', '/v1/extract/invoices', req)
+      invoices: (req: ExtractInvoicesRequest) => call<ExtractInvoicesResponse>('POST', '/v1/extract/invoices', req),
+      documents: (req: ExtractDocumentsRequest) => call<ExtractDocumentsResponse>('POST', '/v1/extract/documents', req)
     },
     approvals: {
       create: (req: CreateApprovalsRequest) => call<CreateApprovalsResponse>('POST', '/v1/approvals', req),

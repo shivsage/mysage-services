@@ -1,9 +1,40 @@
-// MIME and Document AI: POST /v1/mime/parse, POST /v1/extract/invoices
-import { ParseEmailRequest, ExtractInvoicesRequest, type ParsedEmail } from '@mysage/contracts';
+// MIME and Document AI: POST /v1/mime/parse, POST /v1/extract/invoices, POST /v1/extract/documents
+import type { z } from 'zod';
+import { ParseEmailRequest, ExtractInvoicesRequest, ExtractDocumentsRequest, type ParsedEmail } from '@mysage/contracts';
 import { parseMessage, documentAttachments, type ParsedMessage } from '@mysage/mime';
-import { readInvoices, GeminiError, type FileInput } from '@mysage/doc-ai';
+import { readInvoices, readDocuments, GeminiError, type FileInput, type EmailInput, type GeminiConfig } from '@mysage/doc-ai';
 import { ApiError, FILE_JSON_LIMIT, fromBase64, route, type Route } from '../http.ts';
 import type { Services } from '../services.ts';
+import type { Tenant } from '../tenants.ts';
+
+/** This tenant's Gemini settings, or not_configured. */
+function geminiConfig(tenant: Tenant): GeminiConfig {
+  if (!tenant.gemini) throw new ApiError('not_configured', 'Gemini is not set up for this tenant (gemini in tenants.json)');
+  return { apiKey: tenant.gemini.api_key, model: tenant.gemini.model, apiBase: tenant.gemini.api_base, timeoutMs: tenant.gemini.timeout_ms, thinkingLevel: tenant.gemini.thinking_level };
+}
+
+/** The email and files to read: the email's fields (given, or from the raw MIME), the files given, plus the raw email's documents. */
+function documentInput(r: z.output<typeof ExtractInvoicesRequest> | z.output<typeof ExtractDocumentsRequest>): { email?: EmailInput; files: FileInput[] } {
+  let email = r.email;
+  const files: FileInput[] = r.files.map((f, i) => ({ name: f.name, contentType: f.content_type, data: fromBase64(f.content_base64, 'files.' + i + '.content_base64') }));
+  if (r.raw_email_base64) {
+    const m = parseMessage(fromBase64(r.raw_email_base64, 'raw_email_base64'));
+    email = email || { from: m.from, to: m.to, subject: m.subject, date: m.date, text: m.text };
+    for (const a of documentAttachments(m.attachments)) files.push({ name: a.filename, contentType: a.contentType, data: a.data });
+  }
+  // two files with the same name would be ambiguous in the answer: number them
+  const seen = new Map<string, number>();
+  for (const f of files) {
+    const k = f.name.toLowerCase(); const n = (seen.get(k) || 0) + 1; seen.set(k, n);
+    if (n > 1) f.name = f.name.replace(/(\.[^.]*)?$/, ' (' + n + ')$1');
+  }
+  return { email, files };
+}
+
+const geminiErrors = (e: unknown): never => {
+  if (e instanceof GeminiError) throw new ApiError(e.status === 429 ? 'rate_limited' : 'upstream_error', e.message);
+  throw e;
+};
 
 /** The contract shape of a parsed email. */
 export function toParsedEmail(m: ParsedMessage, withContent: boolean): ParsedEmail {
@@ -25,31 +56,23 @@ export function documentRoutes(s: Services): Route[] {
     }),
 
     route('POST', '/v1/extract/invoices', async ({ json, tenant }) => {
-      if (!tenant.gemini) throw new ApiError('not_configured', 'Gemini is not set up for this tenant (gemini in tenants.json)');
+      const cfg = geminiConfig(tenant);
       const r = await json(ExtractInvoicesRequest, FILE_JSON_LIMIT);
-      let email = r.email;
-      const files: FileInput[] = r.files.map((f, i) => ({ name: f.name, contentType: f.content_type, data: fromBase64(f.content_base64, 'files.' + i + '.content_base64') }));
-      if (r.raw_email_base64) {
-        const m = parseMessage(fromBase64(r.raw_email_base64, 'raw_email_base64'));
-        email = email || { from: m.from, to: m.to, subject: m.subject, date: m.date, text: m.text };
-        for (const a of documentAttachments(m.attachments)) files.push({ name: a.filename, contentType: a.contentType, data: a.data });
-      }
-      // two files with the same name would be ambiguous in the answer: number them
-      const seen = new Map<string, number>();
-      for (const f of files) {
-        const k = f.name.toLowerCase(); const n = (seen.get(k) || 0) + 1; seen.set(k, n);
-        if (n > 1) f.name = f.name.replace(/(\.[^.]*)?$/, ' (' + n + ')$1');
-      }
-      try {
-        const out = await readInvoices({
-          apiKey: tenant.gemini.api_key, model: tenant.gemini.model, apiBase: tenant.gemini.api_base,
-          timeoutMs: tenant.gemini.timeout_ms, thinkingLevel: tenant.gemini.thinking_level
-        }, { email, files, knownVendors: r.known_vendors, categories: r.categories, billingTypes: r.billing_types, context: r.context });
-        return { status: 200, body: out };
-      } catch (e) {
-        if (e instanceof GeminiError) throw new ApiError(e.status === 429 ? 'rate_limited' : 'upstream_error', e.message);
-        throw e;
-      }
+      const { email, files } = documentInput(r);
+      const out = await readInvoices(cfg, { email, files, knownVendors: r.known_vendors, categories: r.categories, billingTypes: r.billing_types, context: r.context })
+        .catch(geminiErrors);
+      return { status: 200, body: out };
+    }),
+
+    route('POST', '/v1/extract/documents', async ({ json, tenant }) => {
+      const cfg = geminiConfig(tenant);
+      const r = await json(ExtractDocumentsRequest, FILE_JSON_LIMIT);
+      const { email, files } = documentInput(r);
+      const out = await readDocuments(cfg, {
+        email, files, documentTypes: r.document_types, mode: r.mode, includeTransactions: r.include_transactions,
+        knownVendors: r.known_vendors, categories: r.categories, billingTypes: r.billing_types, context: r.context
+      }).catch(geminiErrors);
+      return { status: 200, body: out };
     })
   ];
 }

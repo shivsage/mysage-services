@@ -151,8 +151,8 @@ export const ParsedEmail = z.object({
 
 // ---------- Document AI: POST /v1/extract/invoices ----------
 export const DEFAULT_BILLING_TYPES = ['Subscription', 'Usage-based', 'Fixed commitment', 'One-time'] as const;
-export const ExtractInvoicesRequest = z.object({
-  // What to read: an email (fields, or the raw MIME), and/or files such as PDF or image invoices.
+// What to read: an email (fields, or the raw MIME), and/or files such as PDF or image documents.
+const documentInput = {
   email: z.object({
     from: z.string().default(''),
     to: z.string().default(''),
@@ -161,15 +161,20 @@ export const ExtractInvoicesRequest = z.object({
     text: z.string().default('')
   }).optional(),
   raw_email_base64: z.string().optional(),
-  files: z.array(FileContent).max(20).default([]),
-  // Hints that make the answers match your platform's own lists.
+  files: z.array(FileContent).max(20).default([])
+};
+// Hints that make the answers match your platform's own lists.
+const readingHints = {
   known_vendors: z.array(z.string().max(80)).max(300).default([]),
   categories: z.array(z.string().max(60)).max(50).default(['Software and SaaS', 'Telecom', 'Utilities', 'Rent', 'Other']),
   billing_types: z.array(z.string().max(40)).min(1).max(20).default([...DEFAULT_BILLING_TYPES]),
   context: z.string().max(300).optional() // e.g. "the accounts mailbox of a company in India"
-}).refine((r) => r.email || r.raw_email_base64 || r.files.length > 0, {
-  message: 'Give an email, raw_email_base64 or at least one file'
-}).meta({ id: 'ExtractInvoicesRequest' });
+};
+const hasInput = (r: { email?: unknown; raw_email_base64?: string; files: unknown[] }) => !!(r.email || r.raw_email_base64 || r.files.length > 0);
+export const ExtractInvoicesRequest = z.object({
+  ...documentInput,
+  ...readingHints
+}).refine(hasInput, { message: 'Give an email, raw_email_base64 or at least one file' }).meta({ id: 'ExtractInvoicesRequest' });
 
 export const ExtractedInvoice = z.object({
   source: z.enum(['file', 'email']),
@@ -194,6 +199,86 @@ export const ExtractInvoicesResponse = z.object({
   files_read: z.array(z.string()),
   files_skipped: z.array(z.object({ name: z.string(), reason: z.string() }))
 }).meta({ id: 'ExtractInvoicesResponse' });
+
+// ---------- Document AI: POST /v1/extract/documents ----------
+// Classifies every document in an email (each attachment, and the email text if it is a document itself), then
+// returns only the types asked for. In extract mode only those documents are read, with fields that suit their type.
+export const DOCUMENT_TYPES = ['invoice', 'receipt', 'credit_note', 'bank_statement', 'credit_card_statement',
+  'purchase_order', 'tax_document', 'payslip', 'contract', 'other'] as const;
+export const DocumentType = z.enum(DOCUMENT_TYPES).meta({ id: 'DocumentType' });
+export const ExtractDocumentsRequest = z.object({
+  ...documentInput,
+  // Only documents of these types are returned (and read). Default: every type except "other".
+  document_types: z.array(DocumentType).min(1).max(DOCUMENT_TYPES.length).default(DOCUMENT_TYPES.filter((t) => t !== 'other')),
+  mode: z.enum(['classify', 'extract']).default('extract'), // classify = only say what each document is
+  include_transactions: z.boolean().default(false),         // statements: also list the transaction lines (up to 200)
+  ...readingHints
+}).refine(hasInput, { message: 'Give an email, raw_email_base64 or at least one file' }).meta({ id: 'ExtractDocumentsRequest' });
+
+const isoDayOrNull = z.string().nullable(); // YYYY-MM-DD
+const Transaction = z.object({
+  date: isoDayOrNull,
+  description: z.string(),         // long card and account numbers are cut to their last 4 digits
+  amount: z.number().nullable(),   // positive = money in or a payment received, negative = money out or a charge
+  balance: z.number().nullable()
+}).meta({ id: 'Transaction' });
+export const DocumentData = z.object({
+  issuer: z.string(),              // vendor, bank, card issuer, employer
+  document_date: isoDayOrNull,
+  reference_number: z.string(),    // invoice, statement or PO number
+  currency: z.string(),            // ISO 4217, or ''
+  notes: z.string(),
+  bill: z.object({                 // invoice, receipt, credit_note
+    amount: z.number().nullable(),
+    tax_amount: z.number().nullable(),
+    due_date: isoDayOrNull,
+    billing_period: z.string(),
+    billing_type: z.string().nullable(),
+    category: z.string(),
+    line_items: z.array(z.object({ description: z.string(), amount: z.string() }))
+  }).nullable(),
+  bank_statement: z.object({
+    account_holder: z.string(),
+    account_last4: z.string(),     // never the full number
+    period_start: isoDayOrNull,
+    period_end: isoDayOrNull,
+    opening_balance: z.number().nullable(),
+    closing_balance: z.number().nullable(),
+    total_credits: z.number().nullable(),
+    total_debits: z.number().nullable(),
+    transactions: z.array(Transaction)
+  }).nullable(),
+  card_statement: z.object({
+    card_last4: z.string(),        // never the full number
+    period_start: isoDayOrNull,
+    period_end: isoDayOrNull,
+    total_due: z.number().nullable(),
+    minimum_due: z.number().nullable(),
+    due_date: isoDayOrNull,
+    credit_limit: z.number().nullable(),
+    available_credit: z.number().nullable(),
+    transactions: z.array(Transaction)
+  }).nullable()
+}).meta({ id: 'DocumentData' });
+export const ExtractedDocument = z.object({
+  source: z.enum(['file', 'email']),
+  source_name: z.string(),         // the file name, or "email"
+  document_type: DocumentType,
+  confidence: z.number().min(0).max(1),
+  reason: z.string(),              // why it was given this type
+  data: DocumentData.nullable()    // null in classify mode
+}).meta({ id: 'ExtractedDocument' });
+export const ExtractDocumentsResponse = z.object({
+  model: z.string(),
+  summary: z.string(),
+  documents: z.array(ExtractedDocument),
+  skipped: z.array(z.object({
+    name: z.string(),
+    reason: z.enum(['unsupported_type', 'too_large', 'type_not_requested']),
+    document_type: DocumentType.optional() // set for type_not_requested
+  })),
+  files_read: z.array(z.string())
+}).meta({ id: 'ExtractDocumentsResponse' });
 
 // ---------- Approvals: POST /v1/approvals, GET /v1/approvals/{id}, POST /v1/approvals/{id}/cancel ----------
 // The service emails the recipient one Verify button per item. They prove they own the address with a one-time
@@ -331,6 +416,11 @@ export type ParsedEmail = z.infer<typeof ParsedEmail>;
 export type ExtractInvoicesRequest = z.input<typeof ExtractInvoicesRequest>;
 export type ExtractedInvoice = z.infer<typeof ExtractedInvoice>;
 export type ExtractInvoicesResponse = z.infer<typeof ExtractInvoicesResponse>;
+export type DocumentType = z.infer<typeof DocumentType>;
+export type ExtractDocumentsRequest = z.input<typeof ExtractDocumentsRequest>;
+export type DocumentData = z.infer<typeof DocumentData>;
+export type ExtractedDocument = z.infer<typeof ExtractedDocument>;
+export type ExtractDocumentsResponse = z.infer<typeof ExtractDocumentsResponse>;
 export type ApprovalChoice = z.infer<typeof ApprovalChoice>;
 export type ApprovalItem = z.infer<typeof ApprovalItem>;
 export type CreateApprovalsRequest = z.input<typeof CreateApprovalsRequest>;
@@ -357,6 +447,7 @@ export const ENDPOINTS = [
   { method: 'delete', path: '/v1/suppressions/{email}', summary: 'Allow emailing an address again', status: 204 },
   { method: 'post', path: '/v1/mime/parse', summary: 'Parse a raw email (MIME) into text and attachments', body: ParseEmailRequest, response: ParsedEmail, status: 200 },
   { method: 'post', path: '/v1/extract/invoices', summary: 'Read invoices from an email and/or files with AI', body: ExtractInvoicesRequest, response: ExtractInvoicesResponse, status: 200 },
+  { method: 'post', path: '/v1/extract/documents', summary: 'Classify the documents in an email and/or files, and read only the types asked for', body: ExtractDocumentsRequest, response: ExtractDocumentsResponse, status: 200 },
   { method: 'post', path: '/v1/approvals', summary: 'Ask someone to verify and answer one or more items by email', body: CreateApprovalsRequest, response: CreateApprovalsResponse, status: 201 },
   { method: 'get', path: '/v1/approvals/{id}', summary: 'Look up an approval and its answer', response: Approval, status: 200 },
   { method: 'post', path: '/v1/approvals/{id}/cancel', summary: 'Cancel a pending approval (its link stops working)', response: Approval, status: 200 },

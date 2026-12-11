@@ -14,7 +14,7 @@ There is one contract for every endpoint: the Zod schemas in [`packages/contract
 | `@mysage/contracts` | Request and response schemas for every endpoint, plus the endpoint list | (new) |
 | `@mysage/smtp` | SMTP client: TLS on 465 or STARTTLS on 587, AUTH PLAIN, HTML and text, **attachments, cc, bcc, reply-to** | `smtp.js` |
 | `@mysage/mime` | Reads a raw email: headers, text, attachments, forwarded emails | `mail.js` (MIME part) |
-| `@mysage/doc-ai` | Gemini invoice extraction plus `normalizeInvoice`; model, categories, billing types and context are configurable | `mail.js` (Gemini), `cleanInvoice` |
+| `@mysage/doc-ai` | Gemini invoice extraction plus `normalizeInvoice`, and **document reading by type** (`readDocuments`: invoices, receipts, bank and credit card statements and more); model, categories, billing types and context are configurable | `mail.js` (Gemini), `cleanInvoice` |
 | `@mysage/microsoft-graph` | `MicrosoftGraph` class: sign-in, the bill filter, MIME download, SharePoint or OneDrive upload, list and download, with a pluggable token store | `outlook.js` |
 | `@mysage/notify` | Branded email templates (`approval-request`, `verification-code`, `notice`) and a `Mailer` with `smtp` and `log` transports | `buildOwnerEmail`, `buildCodeEmail` |
 | `@mysage/approvals` | Approval engine (links, 6-digit codes, sessions, answers, expiry, cancel) and the hosted pages | `/r/<token>` owner pages |
@@ -35,6 +35,7 @@ Every `/v1` call needs `Authorization: Bearer msk_…`. Errors always have this 
 | DELETE | `/v1/suppressions/{email}` | Allow emailing an address again |
 | POST | `/v1/mime/parse` | Raw email (base64) → headers, text, attachments |
 | POST | `/v1/extract/invoices` | An email (fields or raw) and/or PDF or image files → invoices |
+| POST | `/v1/extract/documents` | Same input, plus `document_types`: classifies every attachment (invoice, receipt, bank statement, credit card statement…) and returns, and reads, only the types asked for. See [docs/document-type-scanning.md](docs/document-type-scanning.md). |
 | POST | `/v1/approvals` | Email someone a Verify button per item; they confirm with a code, then answer |
 | GET | `/v1/approvals/{id}` | Status and answer |
 | POST | `/v1/approvals/{id}/cancel` | Withdraw a pending approval (its link stops working) |
@@ -81,7 +82,7 @@ npm install
 npm run tenant:add -- --id saas-recon --name "SaaS Recon" --from finance-bot@example.com
 #   prints the API key and webhook secret once
 npm start            # http://localhost:4000 (PORT, PUBLIC_URL, DATA_DIR, TENANTS_FILE)
-npm test             # 21 tests: packages and the API end to end, no network
+npm test             # 30 tests: packages and the API end to end, no network
 npm run typecheck
 npm run openapi      # writes openapi.json
 ```
@@ -122,7 +123,7 @@ if (!event) return res.status(401).end();
 | `emailOwners` with `buildOwnerEmail` and `smtp.send` | `POST /v1/approvals` (one call per owner) |
 | `/r/<token>`, `/code`, `/verify` and the owner session | Hosted at `/a/<token>` by the service |
 | `actions.answer_confirmation` after an owner answers | Your webhook handler; it updates the invoice status |
-| `mail.readEmail` and `cleanInvoice` | `POST /v1/extract/invoices` |
+| `mail.readEmail` and `cleanInvoice` | `POST /v1/extract/invoices` (or `POST /v1/extract/documents` with `document_types: ["invoice", "receipt"]`) |
 | `outlook.fetchNew` and `fetchOne` | `GET /v1/mailboxes/microsoft/messages` and `…/messages/{id}` |
 | `outlook.upload`, `list`, `download` | `POST /v1/files`, `GET /v1/files`, `GET /v1/files/{drive}/{id}/content` |
 
@@ -132,5 +133,7 @@ Apps keep their own business data and rules: invoices, owners, statuses and audi
 
 - Postgres store and a job queue. The JSON file store suits one server process only.
 - Per-tenant rate limits on the API itself. Code sending is already limited: one code per minute per item, five per hour per address.
+- Scanning a mailbox by document type in one call (`mailbox`, `since`, `document_types` → a background job), and more than one mailbox per tenant. Today the caller fetches emails and sends them to `/v1/extract/documents`. See [docs/document-type-scanning.md](docs/document-type-scanning.md).
+- Password-protected PDFs (common for bank statements) are not unlocked; the service has no way to take a password yet.
 - Gmail mailbox support. SaaS-Recon removed it, so it is not ported.
 - An admin UI for tenants. For now use `npm run tenant:add` (and `--rotate-key`).
