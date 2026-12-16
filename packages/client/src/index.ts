@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import type {
   SendEmailRequest, EmailRecord, Suppression, AddSuppressionRequest, ListSuppressionsResponse, ParseEmailRequest, ParsedEmail, ExtractInvoicesRequest, ExtractInvoicesResponse, ExtractDocumentsRequest, ExtractDocumentsResponse,
+  ScanDocumentsRequest, ScanSummary, DocumentScan, ListMailboxesResponse,
   CreateApprovalsRequest, CreateApprovalsResponse, Approval, ApprovalWebhook, MailboxStatus, ConnectMailboxRequest,
   ListMessagesQuery, ListMessagesResponse, UploadFileRequest, StoredFile, ListFilesQuery, ListFilesResponse
 } from '@mysage/contracts';
@@ -64,12 +65,19 @@ export function createClient(o: ClientOptions) {
       invoices: (req: ExtractInvoicesRequest) => call<ExtractInvoicesResponse>('POST', '/v1/extract/invoices', req),
       documents: (req: ExtractDocumentsRequest) => call<ExtractDocumentsResponse>('POST', '/v1/extract/documents', req)
     },
+    scans: {
+      /** Starts a background scan of a connected mailbox; poll get() or wait for the scan.finished webhook. */
+      start: (req: ScanDocumentsRequest) => call<ScanSummary>('POST', '/v1/documents/scan', req),
+      get: (scanId: string) => call<DocumentScan>('GET', '/v1/documents/scans/' + id(scanId)),
+      cancel: (scanId: string) => call<ScanSummary>('POST', '/v1/documents/scans/' + id(scanId) + '/cancel')
+    },
     approvals: {
       create: (req: CreateApprovalsRequest) => call<CreateApprovalsResponse>('POST', '/v1/approvals', req),
       get: (approvalId: string) => call<Approval>('GET', '/v1/approvals/' + id(approvalId)),
       cancel: (approvalId: string) => call<Approval>('POST', '/v1/approvals/' + id(approvalId) + '/cancel')
     },
     mailboxes: {
+      list: () => call<ListMailboxesResponse>('GET', '/v1/mailboxes'),
       microsoft: {
         status: () => call<MailboxStatus>('GET', '/v1/mailboxes/microsoft'),
         connect: (req: ConnectMailboxRequest = {}) => call<{ auth_url: string }>('POST', '/v1/mailboxes/microsoft/connect', req),
@@ -93,11 +101,12 @@ export function signWebhook(secret: string, body: string): string {
 /**
  * Checks the X-MySage-Signature header of a webhook against the raw request body, and parses it.
  * Returns null when the signature is wrong (answer 401 and ignore the request).
+ * For scans use verifyWebhook<ScanWebhook>(…), or check `event` when one URL receives both kinds.
  */
-export function verifyWebhook(secret: string, rawBody: string | Buffer, signature: string | undefined | null): ApprovalWebhook | null {
+export function verifyWebhook<T = ApprovalWebhook>(secret: string, rawBody: string | Buffer, signature: string | undefined | null): T | null {
   if (!signature) return null;
   const want = Buffer.from(signWebhook(secret, rawBody.toString()));
   const got = Buffer.from(String(signature));
   if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) return null;
-  try { return JSON.parse(rawBody.toString()) as ApprovalWebhook; } catch { return null; }
+  try { return JSON.parse(rawBody.toString()) as T; } catch { return null; }
 }

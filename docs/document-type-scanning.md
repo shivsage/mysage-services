@@ -136,7 +136,7 @@ All dates are `YYYY-MM-DD` or `null`, and all amounts are numbers or `null`. Fie
 
 - Account and card numbers are cut to their **last 4 digits** (`account_last4`, `card_last4`) by the service, not by the AI. So a full number never appears in the response, even if Gemini returns one.
 - Any run of 8 or more digits inside `description`, `notes` and `reference_number` is replaced with `****` plus its last 4 digits.
-- Nothing is stored: the service reads the files, answers and keeps no copy.
+- `POST /v1/extract/documents` stores nothing. A mailbox scan stores its results (not the files) for 7 days, see below.
 
 ## Errors
 
@@ -161,9 +161,66 @@ const out = await client.extract.documents({
 const sorted = await client.extract.documents({ files, mode: 'classify' });
 ```
 
-## Not done yet (later steps)
+## Scanning a mailbox
 
-1. **Scanning a mailbox in one call.** `POST /v1/documents/scan` with `mailbox`, `since`, `until`, `senders` and `document_types`, run as a background job with `scan_id`. Today the caller lists emails (`GET /v1/mailboxes/microsoft/messages`), fetches each one and sends it here.
-2. **More than one mailbox per app.** Today an app connects one Microsoft mailbox.
-3. **A keyword pre-filter by type** before any AI call (sender, subject, file name), and remembering which email and file pairs have already been read.
-4. **Password-protected PDFs.** Bank statements often have one; they are not unlocked yet.
+`POST /v1/documents/scan` finds the emails in a connected mailbox and reads each one as above.
+
+### 1. Connect the mailbox (once)
+
+`POST /v1/mailboxes/microsoft/connect` with `{ "mailbox": "accounts@company.com" }` returns an `auth_url`. Open it in a browser and sign in **as that mailbox**; signing in as anyone else is refused. Without `mailbox`, the call sets the default mailbox, as before. `GET /v1/mailboxes` lists what is connected.
+
+The default mailbox can be scanned too. SharePoint and OneDrive files always use the default mailbox's sign-in.
+
+### 2. Start a scan
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `mailbox` | email | **required** | A connected mailbox |
+| `document_types` | array of types | **required** | Same types as above |
+| `since` | `YYYY-MM-DD` | **required** | Whole days, UTC |
+| `until` | `YYYY-MM-DD` | today | That day is included |
+| `senders` | string[] | everyone | Addresses, or `@domain` (subdomains included). Up to 50 |
+| `folder` | string | `Inbox` | A path such as `Inbox/Statements`. Its sub-folders are not scanned |
+| `max_emails` | 1–500 | 200 | Oldest first. `truncated: true` in the result means more matched |
+| `mode`, `include_transactions`, `known_vendors`, `categories`, `billing_types`, `context` | | | As above |
+| `callback_url` | URL | – | Told when the scan is done or failed |
+
+It answers `202` with a `scan_id` and `status: "queued"`. One scan runs at a time per app; at most 5 can be running or waiting.
+
+Emails from other senders, Jira and GitHub notifications, and emails with no attachment and no document word in the subject or first lines are left out before any AI call. They are counted in `emails_filtered`.
+
+### 3. Get the results
+
+`GET /v1/documents/scans/{id}`, at any time:
+
+- `status`: `queued`, `running`, `done`, `failed` or `cancelled`.
+- Progress: `emails_found`, `emails_scanned`, `emails_failed`, `emails_filtered`, `documents_found`.
+- `documents` and `skipped`: as above, each with the `email` it came from (`id`, `message_id`, `received_at`, `from`, `subject`).
+- `failed_emails`: emails that could not be read, each with the reason.
+
+One unreadable email does not stop a scan. Three in a row do (`failed`, with `error`), because then the problem is usually the account or the quota. Results found before that are kept.
+
+`POST /v1/documents/scans/{id}/cancel` stops a scan. The email being read at that moment is not added.
+
+The `scan.finished` webhook is signed like the approval webhook. It has the status and counts but **no document data**; fetch that with GET.
+
+```ts
+const { scan_id } = await client.scans.start({
+  mailbox: 'accounts@company.com', document_types: ['bank_statement'], since: '2026-11-01', until: '2026-11-30',
+  senders: ['@hdfcbank.com'], callback_url: 'https://app.example.com/webhooks/mysage'
+});
+// in the webhook handler:
+const hook = verifyWebhook<ScanWebhook>(secret, rawBody, req.headers['x-mysage-signature']);
+if (hook) { const scan = await client.scans.get(hook.scan.scan_id); /* scan.documents */ }
+```
+
+### Storage and restarts
+
+Results, including balances and names, are kept in the service's store for 7 days and then deleted. Progress is saved after every email, so after a restart a scan carries on where it stopped. This needs a single server process, like the rest of the service today.
+
+## Not done yet
+
+1. **Shared mailboxes** nobody signs in to. They need a different Microsoft permission (`Mail.Read.Shared` or application access).
+2. **Remembering what was read between scans.** Scanning the same dates again reads, and pays for, the same emails again.
+3. **Password-protected PDFs.** Bank statements often have one; they are not unlocked.
+4. **Excel and CSV statements.** Only PDFs and images are read.

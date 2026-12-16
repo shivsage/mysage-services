@@ -280,6 +280,70 @@ export const ExtractDocumentsResponse = z.object({
   files_read: z.array(z.string())
 }).meta({ id: 'ExtractDocumentsResponse' });
 
+// ---------- Mailbox scans: POST /v1/documents/scan, GET /v1/documents/scans/{id}, POST /v1/documents/scans/{id}/cancel ----------
+// Reads the documents of the types asked for out of a connected mailbox. Runs in the background: the POST answers 202
+// with a scan_id, GET gives progress and results (kept 7 days), and callback_url is told when the scan has finished.
+const realDate = isoDate.refine((v) => { const d = new Date(v + 'T00:00:00Z'); return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v; }, 'Not a real date');
+export const ScanDocumentsRequest = z.object({
+  mailbox: z.email(),                                                   // a connected mailbox, see GET /v1/mailboxes
+  document_types: z.array(DocumentType).min(1).max(DOCUMENT_TYPES.length),
+  since: realDate,                                                      // whole days, UTC
+  until: realDate.optional(),                                           // included; default today
+  senders: z.array(z.string().trim().max(254).regex(/^[^@\s]*@[^@\s]+$/, 'An address, or @domain (subdomains included)')).max(50).default([]),
+  folder: z.string().trim().min(1).max(300).default('Inbox'),           // a path, e.g. "Inbox/Statements" or "Finance"; sub-folders are not included
+  max_emails: z.number().int().min(1).max(500).default(200),
+  mode: z.enum(['classify', 'extract']).default('extract'),
+  include_transactions: z.boolean().default(false),
+  ...readingHints,
+  callback_url: z.url().optional()
+}).refine((r) => !r.until || r.until >= r.since, { message: 'until is before since', path: ['until'] }).meta({ id: 'ScanDocumentsRequest' });
+
+export const ScanStatus = z.enum(['queued', 'running', 'done', 'failed', 'cancelled']);
+export const ScannedEmail = z.object({
+  id: z.string(),                       // Microsoft Graph id, for GET /v1/mailboxes/microsoft/messages/{id}
+  message_id: z.string(),               // the Message-ID header
+  received_at: z.string().nullable(),
+  from: z.string(),
+  subject: z.string()
+}).meta({ id: 'ScannedEmail' });
+export const ScanSummary = z.object({
+  scan_id: z.string(),
+  status: ScanStatus,
+  error: z.string().optional(),         // why it failed; results found before that are kept
+  mailbox: z.string(),
+  folder: z.string(),
+  since: z.string(),
+  until: z.string(),
+  document_types: z.array(DocumentType),
+  mode: z.enum(['classify', 'extract']),
+  emails_found: z.number().int(),       // emails to read, after the filters
+  emails_scanned: z.number().int(),     // read so far, including failed ones
+  emails_failed: z.number().int(),
+  emails_filtered: z.number().int(),    // left out without AI: other senders, or no attachment and no sign of a document
+  documents_found: z.number().int(),
+  truncated: z.boolean(),               // more emails matched than max_emails; scan again from the last received_at
+  created_at: z.string(),
+  finished_at: z.string().nullable(),
+  expires_at: z.string()                // results are deleted after this
+}).meta({ id: 'ScanSummary' });
+export const DocumentScan = ScanSummary.extend({
+  documents: z.array(ExtractedDocument.extend({ email: ScannedEmail })),
+  skipped: z.array(z.object({
+    email: ScannedEmail,
+    name: z.string(),
+    reason: z.enum(['unsupported_type', 'too_large', 'type_not_requested']),
+    document_type: DocumentType.optional()
+  })),
+  failed_emails: z.array(z.object({ email: ScannedEmail, reason: z.string() }))
+}).meta({ id: 'DocumentScan' });
+// Webhook POSTed to callback_url when a scan is done or failed (signed like ApprovalWebhook). It carries no document
+// data: fetch the results with GET /v1/documents/scans/{id}.
+export const ScanWebhook = z.object({
+  event: z.enum(['scan.finished']),
+  sent_at: z.string(),
+  scan: ScanSummary
+}).meta({ id: 'ScanWebhook' });
+
 // ---------- Approvals: POST /v1/approvals, GET /v1/approvals/{id}, POST /v1/approvals/{id}/cancel ----------
 // The service emails the recipient one Verify button per item. They prove they own the address with a one-time
 // code, then pick a choice on a page the service hosts. The answer comes back by webhook and GET.
@@ -359,9 +423,17 @@ export const MailboxStatus = z.object({
 }).meta({ id: 'MailboxStatus' });
 export const ConnectMailboxRequest = z.object({
   files: z.boolean().default(false), // also ask for SharePoint / OneDrive access (Files.ReadWrite.All)
-  return_url: z.url().optional()     // where the browser goes after signing in
+  return_url: z.url().optional(),    // where the browser goes after signing in
+  mailbox: z.email().optional()      // connect this address as an additional mailbox; omitted = the default mailbox
 }).meta({ id: 'ConnectMailboxRequest' });
 export const ConnectMailboxResponse = z.object({ auth_url: z.string() }).meta({ id: 'ConnectMailboxResponse' });
+export const ConnectedMailbox = z.object({
+  address: z.string(),
+  provider: z.enum(['microsoft']),
+  default: z.boolean(),              // the one the /v1/mailboxes/microsoft and /v1/files endpoints use
+  files_connected: z.boolean()
+}).meta({ id: 'ConnectedMailbox' });
+export const ListMailboxesResponse = z.object({ mailboxes: z.array(ConnectedMailbox) }).meta({ id: 'ListMailboxesResponse' });
 export const ListMessagesQuery = z.object({
   since: isoDate,
   max: z.coerce.number().int().min(1).max(200).default(50),
@@ -421,6 +493,12 @@ export type ExtractDocumentsRequest = z.input<typeof ExtractDocumentsRequest>;
 export type DocumentData = z.infer<typeof DocumentData>;
 export type ExtractedDocument = z.infer<typeof ExtractedDocument>;
 export type ExtractDocumentsResponse = z.infer<typeof ExtractDocumentsResponse>;
+export type ScanDocumentsRequest = z.input<typeof ScanDocumentsRequest>;
+export type ScannedEmail = z.infer<typeof ScannedEmail>;
+export type ScanSummary = z.infer<typeof ScanSummary>;
+export type DocumentScan = z.infer<typeof DocumentScan>;
+export type ScanWebhook = z.infer<typeof ScanWebhook>;
+export type ListMailboxesResponse = z.infer<typeof ListMailboxesResponse>;
 export type ApprovalChoice = z.infer<typeof ApprovalChoice>;
 export type ApprovalItem = z.infer<typeof ApprovalItem>;
 export type CreateApprovalsRequest = z.input<typeof CreateApprovalsRequest>;
@@ -448,6 +526,10 @@ export const ENDPOINTS = [
   { method: 'post', path: '/v1/mime/parse', summary: 'Parse a raw email (MIME) into text and attachments', body: ParseEmailRequest, response: ParsedEmail, status: 200 },
   { method: 'post', path: '/v1/extract/invoices', summary: 'Read invoices from an email and/or files with AI', body: ExtractInvoicesRequest, response: ExtractInvoicesResponse, status: 200 },
   { method: 'post', path: '/v1/extract/documents', summary: 'Classify the documents in an email and/or files, and read only the types asked for', body: ExtractDocumentsRequest, response: ExtractDocumentsResponse, status: 200 },
+  { method: 'post', path: '/v1/documents/scan', summary: 'Scan a connected mailbox for documents of the types asked for (runs in the background)', body: ScanDocumentsRequest, response: ScanSummary, status: 202 },
+  { method: 'get', path: '/v1/documents/scans/{id}', summary: 'Progress and results of a mailbox scan', response: DocumentScan, status: 200 },
+  { method: 'post', path: '/v1/documents/scans/{id}/cancel', summary: 'Stop a mailbox scan; what it found so far is kept', response: ScanSummary, status: 200 },
+  { method: 'get', path: '/v1/mailboxes', summary: 'List the connected mailboxes', response: ListMailboxesResponse, status: 200 },
   { method: 'post', path: '/v1/approvals', summary: 'Ask someone to verify and answer one or more items by email', body: CreateApprovalsRequest, response: CreateApprovalsResponse, status: 201 },
   { method: 'get', path: '/v1/approvals/{id}', summary: 'Look up an approval and its answer', response: Approval, status: 200 },
   { method: 'post', path: '/v1/approvals/{id}/cancel', summary: 'Cancel a pending approval (its link stops working)', response: Approval, status: 200 },

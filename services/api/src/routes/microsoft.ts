@@ -1,5 +1,5 @@
 // Microsoft 365 mailbox and SharePoint / OneDrive files:
-//   GET  /v1/mailboxes/microsoft, POST /v1/mailboxes/microsoft/connect,
+//   GET  /v1/mailboxes, GET /v1/mailboxes/microsoft, POST /v1/mailboxes/microsoft/connect,
 //   GET  /v1/mailboxes/microsoft/messages, GET /v1/mailboxes/microsoft/messages/{id}
 //   POST /v1/files, GET /v1/files, GET /v1/files/{drive_id}/{id}/content
 // plus the browser callback GET /oauth/microsoft/callback (no API key: it is checked by its state).
@@ -13,7 +13,7 @@ import { ApiError, FILE_JSON_LIMIT, fromBase64, route, type Route } from '../htt
 import { toParsedEmail } from './documents.ts';
 import type { Services } from '../services.ts';
 
-interface OAuthState { id: string; tenant_id: string; files: boolean; return_url?: string; expires: number }
+interface OAuthState { id: string; tenant_id: string; files: boolean; mailbox?: string; return_url?: string; expires: number }
 const STATE_MINUTES = 15;
 const MAX_MIME = 40 * 1024 * 1024;
 
@@ -34,17 +34,18 @@ async function g<T>(p: Promise<T>): Promise<T> {
 
 export function microsoftRoutes(s: Services): Route[] {
   return [
+    route('GET', '/v1/mailboxes', async ({ tenant }) => ({ status: 200, body: { mailboxes: await s.mailboxes(tenant) } })),
     route('GET', '/v1/mailboxes/microsoft', async ({ tenant }) => {
       if (!tenant.microsoft) return { status: 200, body: { configured: false, connected: false, account: '', files_connected: false, problem: 'Microsoft 365 is not set up for this tenant' } };
       return { status: 200, body: { configured: true, ...(await s.graph(tenant).status()) } };
     }),
     route('POST', '/v1/mailboxes/microsoft/connect', async ({ json, tenant }) => {
       const r = await json(ConnectMailboxRequest);
-      const graph = s.graph(tenant);
+      const graph = r.mailbox ? await s.graphFor(tenant, r.mailbox) : s.graph(tenant);
       const state = crypto.randomBytes(24).toString('base64url');
-      await s.store.put<OAuthState>('oauth_states', state, { id: state, tenant_id: tenant.id, files: r.files, ...(r.return_url ? { return_url: r.return_url } : {}), expires: Date.now() + STATE_MINUTES * 60_000 });
+      await s.store.put<OAuthState>('oauth_states', state, { id: state, tenant_id: tenant.id, files: r.files, ...(r.mailbox ? { mailbox: r.mailbox } : {}), ...(r.return_url ? { return_url: r.return_url } : {}), expires: Date.now() + STATE_MINUTES * 60_000 });
       const st = await graph.status();
-      return { status: 200, body: { auth_url: graph.authUrl({ state, files: r.files, loginHint: st.account || undefined }) } };
+      return { status: 200, body: { auth_url: graph.authUrl({ state, files: r.files, loginHint: r.mailbox || st.account || undefined }) } };
     }),
     route('GET', '/v1/mailboxes/microsoft/messages', async ({ query, tenant }) => {
       const q = query(ListMessagesQuery);
@@ -102,7 +103,7 @@ export async function microsoftCallback(s: Services, req: IncomingMessage, res: 
   const t = s.tenants.get(st.tenant_id);
   if (!t) return done(false, 'Unknown tenant.');
   try {
-    const r = await s.graph(t).finishSignIn(code, { files: st.files });
+    const r = await (st.mailbox ? await s.graphFor(t, st.mailbox) : s.graph(t)).finishSignIn(code, { files: st.files, expectAccount: st.mailbox });
     done(true, 'Connected as ' + r.account + (st.files ? (r.files ? ', with SharePoint / OneDrive.' : '. Files access was not approved.') : '.') + ' You can close this page.');
   } catch (e: any) { done(false, e.message); }
 }

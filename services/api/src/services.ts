@@ -2,11 +2,13 @@
 // and signed webhooks.
 import crypto from 'node:crypto';
 import type { Store } from '@mysage/store';
+import type { ListMailboxesResponse } from '@mysage/contracts';
 import { Mailer, verificationCodeEmail } from '@mysage/notify';
 import type { MailMessage, Address } from '@mysage/smtp';
 import { MicrosoftGraph, type TokenRecord } from '@mysage/microsoft-graph';
 import { ApprovalsEngine, publicApproval, type ApprovalRecord } from '@mysage/approvals';
 import { signWebhook } from '@mysage/client';
+import { ScanService, scanSummary } from './scans.ts';
 import { EmailService, type OutgoingEmail, type StoredEmail } from './email.ts';
 import { ApiError } from './http.ts';
 import type { Tenant, Tenants } from './tenants.ts';
@@ -31,10 +33,18 @@ export class Services {
   readonly tenants: Tenants;
   readonly engine: ApprovalsEngine;
   readonly emails: EmailService;
+  readonly scans: ScanService;
   private graphs = new Map<string, MicrosoftGraph>();
   constructor(o: ServiceOptions) {
     this.o = o; this.store = o.store; this.tenants = o.tenants;
     this.emails = new EmailService({ store: o.store, mailer: (t) => this.mailer(t), tenant: (id) => this.tenants.get(id), log: (m) => this.log(m) });
+    this.scans = new ScanService({
+      store: o.store, tenant: (id) => this.tenants.get(id), mailbox: (t, address) => this.mailbox(t, address), log: (m) => this.log(m),
+      onFinished: (t, r) => {
+        if (!r.request.callback_url) return;
+        this.deliver(t, r.request.callback_url, 'scan.finished', { scan: scanSummary(r) }, r.id).catch((e) => this.log('Webhook error: ' + e.message));
+      }
+    });
     this.engine = new ApprovalsEngine({
       store: o.store,
       log: this.log,
@@ -70,11 +80,12 @@ export class Services {
   /** Sends one email now and keeps a record of it (same path as POST /v1/emails). Never throws for a failed send. */
   sendEmail(t: Tenant, m: OutgoingEmail): Promise<StoredEmail> { return this.emails.send(t, m); }
 
-  graph(t: Tenant): MicrosoftGraph {
+  /** The tenant's default mailbox (and its files), or with `address` the client of an additional mailbox. */
+  graph(t: Tenant, address?: string): MicrosoftGraph {
     if (!t.microsoft) throw new ApiError('not_configured', 'Microsoft 365 is not set up for this tenant (microsoft in tenants.json)');
-    let g = this.graphs.get(t.id);
+    const key = t.id + (address ? '|' + address.toLowerCase() : '');   // tenant ids never contain "|"
+    let g = this.graphs.get(key);
     if (!g) {
-      const key = t.id;
       g = new MicrosoftGraph({
         tenantId: t.microsoft.tenant_id, clientId: t.microsoft.client_id, clientSecret: t.microsoft.client_secret,
         redirectUri: this.publicUrl + '/oauth/microsoft/callback',
@@ -83,27 +94,51 @@ export class Services {
         get: async () => (await this.store.get<TokenRecord & { id: string }>('ms_tokens', key)),
         set: async (v) => v ? this.store.put('ms_tokens', key, { id: key, ...v }) : this.store.delete('ms_tokens', key)
       });
-      this.graphs.set(t.id, g);
+      this.graphs.set(key, g);
     }
     return g;
   }
 
-  /** POSTs approval.answered to the approval's callback_url, signed with the tenant's webhook secret; retried on failure. */
+  /** The client that holds (or, when connecting, will hold) the sign-in of `address`: the default one if it is that account. */
+  async graphFor(t: Tenant, address: string): Promise<MicrosoftGraph> {
+    const main = this.graph(t);
+    return (await main.status()).account.toLowerCase() === address.toLowerCase() ? main : this.graph(t, address);
+  }
+  /** Like graphFor, but the mailbox must be connected. */
+  async mailbox(t: Tenant, address: string): Promise<MicrosoftGraph> {
+    const g = await this.graphFor(t, address);
+    if (!(await g.status()).connected) throw new ApiError('not_configured', address + ' is not connected. Connect it with POST /v1/mailboxes/microsoft/connect and "mailbox".');
+    return g;
+  }
+  async mailboxes(t: Tenant): Promise<ListMailboxesResponse['mailboxes']> {
+    const all = await this.store.list<TokenRecord & { id: string }>('ms_tokens', (r) => r.id === t.id || r.id.startsWith(t.id + '|'));
+    const main = all.find((r) => r.id === t.id);
+    return all.filter((r) => r === main || r.account.toLowerCase() !== main?.account.toLowerCase())
+      .map((r) => ({ address: r.account, provider: 'microsoft' as const, default: r === main, files_connected: r.files }))
+      .sort((a, b) => Number(b.default) - Number(a.default) || a.address.localeCompare(b.address));
+  }
+
+  /** POSTs approval.answered to the approval's callback_url. */
   async webhook(r: ApprovalRecord): Promise<void> {
     if (!r.callback_url) return;
     const t = this.tenants.get(r.tenant_id); if (!t) return;
-    const body = JSON.stringify({ event: 'approval.answered', sent_at: new Date().toISOString(), approval: publicApproval(r) });
-    const headers = { 'content-type': 'application/json', 'user-agent': 'mysage-services/1', 'x-mysage-event': 'approval.answered', 'x-mysage-signature': signWebhook(t.webhook_secret, body) };
+    await this.deliver(t, r.callback_url, 'approval.answered', { approval: publicApproval(r) }, r.id);
+  }
+
+  /** POSTs one event to a callback_url, signed with the tenant's webhook secret; retried on failure. */
+  private async deliver(t: Tenant, url: string, event: string, data: object, about: string): Promise<void> {
+    const body = JSON.stringify({ event, sent_at: new Date().toISOString(), ...data });
+    const headers = { 'content-type': 'application/json', 'user-agent': 'mysage-services/1', 'x-mysage-event': event, 'x-mysage-signature': signWebhook(t.webhook_secret, body) };
     const delays = this.o.webhookRetryDelaysMs || [5_000, 60_000, 600_000];
     const f = this.o.fetch || fetch;
     for (let attempt = 0; ; attempt++) {
       let why = '';
       try {
-        const res = await f(r.callback_url, { method: 'POST', headers, body, signal: AbortSignal.timeout(15_000) });
+        const res = await f(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(15_000) });
         if (res.ok) return;
         why = 'HTTP ' + res.status;
       } catch (e: any) { why = e.message; }
-      if (attempt >= delays.length) { this.log('[' + t.id + '] webhook for ' + r.id + ' gave up after ' + (attempt + 1) + ' tries: ' + why); return; }
+      if (attempt >= delays.length) { this.log('[' + t.id + '] webhook for ' + about + ' gave up after ' + (attempt + 1) + ' tries: ' + why); return; }
       await new Promise((ok) => setTimeout(ok, delays[attempt]).unref?.());
     }
   }

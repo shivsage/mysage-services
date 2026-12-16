@@ -35,7 +35,7 @@ export function buildOpenApi(serverUrl = 'http://localhost:4000'): Record<string
     info: {
       title: 'mySage services', version: API_VERSION,
       description: 'Shared services for mySage platforms: email, MIME parsing, invoice extraction, approvals by email, Microsoft 365 mail and files. ' +
-        'Authenticate with "Authorization: Bearer msk_…". Approval answers are POSTed to your callback_url, signed with X-MySage-Signature: sha256=HMAC(body, webhook secret).'
+        'Authenticate with "Authorization: Bearer msk_…". Approval answers and finished mailbox scans are POSTed to your callback_url, signed with X-MySage-Signature: sha256=HMAC(body, webhook secret).'
     },
     servers: [{ url: serverUrl }],
     components: { securitySchemes: { apiKey: { type: 'http', scheme: 'bearer' } }, schemas },

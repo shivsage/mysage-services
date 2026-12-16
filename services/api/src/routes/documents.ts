@@ -8,9 +8,26 @@ import type { Services } from '../services.ts';
 import type { Tenant } from '../tenants.ts';
 
 /** This tenant's Gemini settings, or not_configured. */
-function geminiConfig(tenant: Tenant): GeminiConfig {
+export function geminiConfig(tenant: Tenant): GeminiConfig {
   if (!tenant.gemini) throw new ApiError('not_configured', 'Gemini is not set up for this tenant (gemini in tenants.json)');
   return { apiKey: tenant.gemini.api_key, model: tenant.gemini.model, apiBase: tenant.gemini.api_base, timeoutMs: tenant.gemini.timeout_ms, thinkingLevel: tenant.gemini.thinking_level };
+}
+
+/** A parsed email as the document readers take it: its fields, and its attached documents. */
+export function messageInput(m: ParsedMessage): { email: EmailInput; files: FileInput[] } {
+  return {
+    email: { from: m.from, to: m.to, subject: m.subject, date: m.date, text: m.text },
+    files: numberDuplicates(documentAttachments(m.attachments).map((a) => ({ name: a.filename, contentType: a.contentType, data: a.data })))
+  };
+}
+/** Two files with the same name would be ambiguous in the answer: number them. */
+function numberDuplicates(files: FileInput[]): FileInput[] {
+  const seen = new Map<string, number>();
+  for (const f of files) {
+    const k = f.name.toLowerCase(); const n = (seen.get(k) || 0) + 1; seen.set(k, n);
+    if (n > 1) f.name = f.name.replace(/(\.[^.]*)?$/, ' (' + n + ')$1');
+  }
+  return files;
 }
 
 /** The email and files to read: the email's fields (given, or from the raw MIME), the files given, plus the raw email's documents. */
@@ -22,13 +39,7 @@ function documentInput(r: z.output<typeof ExtractInvoicesRequest> | z.output<typ
     email = email || { from: m.from, to: m.to, subject: m.subject, date: m.date, text: m.text };
     for (const a of documentAttachments(m.attachments)) files.push({ name: a.filename, contentType: a.contentType, data: a.data });
   }
-  // two files with the same name would be ambiguous in the answer: number them
-  const seen = new Map<string, number>();
-  for (const f of files) {
-    const k = f.name.toLowerCase(); const n = (seen.get(k) || 0) + 1; seen.set(k, n);
-    if (n > 1) f.name = f.name.replace(/(\.[^.]*)?$/, ' (' + n + ')$1');
-  }
-  return { email, files };
+  return { email, files: numberDuplicates(files) };
 }
 
 const geminiErrors = (e: unknown): never => {

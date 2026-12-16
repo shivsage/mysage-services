@@ -7,13 +7,14 @@ import { ApiError, DEFAULT_JSON_LIMIT, match, parse, readBody, sendError, sendJs
 import { Services, type ServiceOptions } from './services.ts';
 import { emailRoutes } from './routes/emails.ts';
 import { documentRoutes } from './routes/documents.ts';
+import { scanRoutes } from './routes/scans.ts';
 import { approvalRoutes } from './routes/approvals.ts';
 import { microsoftRoutes, microsoftCallback } from './routes/microsoft.ts';
 import { buildOpenApi } from './openapi.ts';
 
 export function createApp(o: ServiceOptions) {
   const s = new Services(o);
-  const routes: Route[] = [...emailRoutes(s), ...documentRoutes(s), ...approvalRoutes(s), ...microsoftRoutes(s)];
+  const routes: Route[] = [...emailRoutes(s), ...documentRoutes(s), ...scanRoutes(s), ...approvalRoutes(s), ...microsoftRoutes(s)];
   const pages = createApprovalPages({ engine: s.engine, branding: (id) => s.tenant(id).branding, basePath: '/a' });
   let openapi: string | null = null;
 
@@ -73,7 +74,8 @@ export function createApp(o: ServiceOptions) {
     });
   });
   if (o.schedulerIntervalMs !== 0) s.emails.startScheduler(o.schedulerIntervalMs || 10_000);
-  server.on('close', () => s.emails.stopScheduler());
+  s.scans.start();
+  server.on('close', () => { s.emails.stopScheduler(); s.scans.stop(); });
   server.requestTimeout = 5 * 60_000; // extraction of large files can take a while
   return { server, services: s };
 }

@@ -63,6 +63,19 @@ export function mayBeBill(x: { from?: { emailAddress?: { address?: string } }; h
   return !NOT_BILLS.test(from) && (!!x.hasAttachments || BILL_WORDS.test((x.subject || '') + ' ' + (x.bodyPreview || '')));
 }
 
+const DOCUMENT_WORDS = /credit note|refund|payslip|pay ?stub|salary|contract|agreement|quotation|proposal|certificate|\btds\b|form.?16|purchase order/i;
+/** Like mayBeBill, for any document type: a file attached, or a bill or document word in the subject or first lines. */
+export function mayHaveDocuments(x: Parameters<typeof mayBeBill>[0]): boolean {
+  const from = String(x.from?.emailAddress?.address || '').trim();
+  return mayBeBill(x) || (!NOT_BILLS.test(from) && DOCUMENT_WORDS.test((x.subject || '') + ' ' + (x.bodyPreview || '')));
+}
+/** Whether an address is one of `senders`: full addresses, or "@domain" (which includes its subdomains). Empty = everyone. */
+export function fromSenders(address: string, senders: string[]): boolean {
+  if (!senders.length) return true;
+  const a = address.trim().toLowerCase(), domain = a.slice(a.lastIndexOf('@') + 1);
+  return senders.some((x) => { const w = x.trim().toLowerCase(); return w.startsWith('@') ? domain === w.slice(1) || domain.endsWith('.' + w.slice(1)) : a === w; });
+}
+
 /**
  * A SharePoint folder link — a "Copy link" sharing link, the folder's address, or the browser address of the folder view
  * (…/AllItems.aspx?id=/sites/Finance/Shared Documents/Invoices) — as a Graph shares id.
@@ -126,8 +139,11 @@ export class MicrosoftGraph {
     return b;
   }
 
-  /** Finishes the sign-in with the `code` Microsoft sent back. `files` = what was asked for in authUrl. */
-  async finishSignIn(code: string, o: { files?: boolean } = {}): Promise<{ account: string; files: boolean }> {
+  /**
+   * Finishes the sign-in with the `code` Microsoft sent back. `files` = what was asked for in authUrl.
+   * With `expectAccount`, signing in as anyone else is refused and nothing is saved.
+   */
+  async finishSignIn(code: string, o: { files?: boolean; expectAccount?: string } = {}): Promise<{ account: string; files: boolean }> {
     const wantFiles = !!o.files;
     const b = await this.tokenCall({ code, redirect_uri: this.cfg.redirectUri, grant_type: 'authorization_code', scope: wantFiles ? MAIL_SCOPE + ' ' + FILES_SCOPE : MAIL_SCOPE });
     if (!b.refresh_token) throw new GraphError("Microsoft did not return a long-term token. Check that offline_access is in the app's API permissions.", 400, 'no_refresh_token');
@@ -136,7 +152,15 @@ export class MicrosoftGraph {
     this.cached = { mail: { token: b.access_token, until: until(b) } };
     this.folders.clear();
     const me = await this.graph('/me?$select=mail,userPrincipalName,displayName');
-    const account = me.mail || me.userPrincipalName || '';
+    let account = me.mail || me.userPrincipalName || '';
+    if (o.expectAccount) {
+      const want = o.expectAccount.toLowerCase();
+      if (![me.mail, me.userPrincipalName].some((x) => String(x || '').toLowerCase() === want)) {
+        this.cached = {}; // this token belongs to someone else
+        throw new GraphError('You signed in as ' + account + ', not ' + o.expectAccount + '. Connect again with the right account.', 400, 'wrong_account');
+      }
+      account = o.expectAccount;
+    }
     const old = await this.tokens.get();
     await this.tokens.set({
       refresh_token: b.refresh_token, account, name: me.displayName || '', connected_at: new Date().toISOString(),
@@ -225,18 +249,29 @@ export class MicrosoftGraph {
 
   /** Inbox emails received on or after `since` (YYYY-MM-DD), oldest first. onlyBills leaves out emails that can't be a bill. */
   async listMessages(o: { since: string; max?: number; onlyBills?: boolean }): Promise<{ messages: MessageMeta[]; skipped_not_bills: number }> {
-    const max = o.max ?? 50; const onlyBills = o.onlyBills !== false;
-    const messages: MessageMeta[] = []; let skipped = 0, listed = 0;
-    let next: string | null = '/me/mailFolders/inbox/messages?' + new URLSearchParams({
-      $filter: 'receivedDateTime ge ' + o.since + 'T00:00:00Z', $orderby: 'receivedDateTime asc',
+    const r = await this.findMessages({ since: o.since, max: o.max, keep: o.onlyBills === false ? undefined : mayBeBill, stopAtMax: true });
+    return { messages: r.messages, skipped_not_bills: r.filtered };
+  }
+
+  /**
+   * Emails in one folder (default Inbox), oldest first, received from `since` to the end of `until` (YYYY-MM-DD, UTC).
+   * `filtered` counts the ones `keep` left out; `truncated` = there are more than were looked at or returned
+   * (with stopAtMax it does not look further once it has `max`, so `truncated` only says more pages exist).
+   */
+  async findMessages(o: { since: string; until?: string; folder?: string; max?: number; keep?: (x: any) => boolean; stopAtMax?: boolean }): Promise<{ messages: MessageMeta[]; filtered: number; truncated: boolean }> {
+    const max = o.max ?? 50;
+    const messages: MessageMeta[] = []; let filtered = 0, listed = 0;
+    const end = o.until ? ' and receivedDateTime lt ' + new Date(Date.parse(o.until + 'T00:00:00Z') + 86400_000).toISOString().slice(0, 10) + 'T00:00:00Z' : '';
+    let next: string | null = '/me/mailFolders/' + await this.mailFolder(o.folder) + '/messages?' + new URLSearchParams({
+      $filter: 'receivedDateTime ge ' + o.since + 'T00:00:00Z' + end, $orderby: 'receivedDateTime asc',
       $select: 'id,internetMessageId,receivedDateTime,subject,from,hasAttachments,bodyPreview', $top: '100'
     });
-    while (next && listed < 5000 && messages.length < max) {
+    while (next && listed < 5000 && !(o.stopAtMax && messages.length >= max)) {
       const page = await this.graph(next);
       for (const x of page.value || []) {
         listed++;
-        if (onlyBills && !mayBeBill(x)) { skipped++; continue; }
-        if (messages.length >= max) break;
+        if (o.keep && !o.keep(x)) { filtered++; continue; }
+        if (messages.length >= max) return { messages, filtered, truncated: true };
         messages.push({
           id: x.id, key: 'ms:' + idKey(x.id), message_id: String(x.internetMessageId || '').replace(/\s+/g, ''),
           received_at: x.receivedDateTime || null, subject: x.subject || '', from: x.from?.emailAddress?.address || '', has_attachments: !!x.hasAttachments
@@ -244,7 +279,21 @@ export class MicrosoftGraph {
       }
       next = page['@odata.nextLink'] || null;
     }
-    return { messages, skipped_not_bills: skipped };
+    return { messages, filtered, truncated: !!next };
+  }
+
+  /** The id of a mail folder given as a path, e.g. "Inbox/Statements". "Inbox" works whatever the mailbox's language. */
+  private async mailFolder(path = 'Inbox'): Promise<string> {
+    const names = path.split('/').map((x) => x.trim()).filter(Boolean);
+    let id = '';
+    if (!names.length || /^inbox$/i.test(names[0])) { id = 'inbox'; names.shift(); }
+    for (const name of names) {
+      const r = await this.graph('/me/mailFolders' + (id ? '/' + encodeURIComponent(id) + '/childFolders' : '') + '?' +
+        new URLSearchParams({ $filter: "displayName eq '" + name.replace(/'/g, "''") + "'", $select: 'id,displayName' }));
+      id = r.value?.[0]?.id || '';
+      if (!id) throw new GraphError('The mail folder "' + path + '" was not found.', 404, 'folder_not_found');
+    }
+    return encodeURIComponent(id);
   }
 
   /** One email as raw MIME; null if it is gone (or larger than maxBytes). */

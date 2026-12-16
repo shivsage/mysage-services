@@ -36,11 +36,15 @@ Every `/v1` call needs `Authorization: Bearer msk_…`. Errors always have this 
 | POST | `/v1/mime/parse` | Raw email (base64) → headers, text, attachments |
 | POST | `/v1/extract/invoices` | An email (fields or raw) and/or PDF or image files → invoices |
 | POST | `/v1/extract/documents` | Same input, plus `document_types`: classifies every attachment (invoice, receipt, bank statement, credit card statement…) and returns, and reads, only the types asked for. See [docs/document-type-scanning.md](docs/document-type-scanning.md). |
+| POST | `/v1/documents/scan` | Scan a connected mailbox for documents of the types asked for. Runs in the background: answers 202 with a `scan_id`. See [docs/document-type-scanning.md](docs/document-type-scanning.md#scanning-a-mailbox) |
+| GET | `/v1/documents/scans/{id}` | A scan's progress and results (kept 7 days) |
+| POST | `/v1/documents/scans/{id}/cancel` | Stop a scan; what it found so far is kept |
+| GET | `/v1/mailboxes` | The connected mailboxes |
 | POST | `/v1/approvals` | Email someone a Verify button per item; they confirm with a code, then answer |
 | GET | `/v1/approvals/{id}` | Status and answer |
 | POST | `/v1/approvals/{id}/cancel` | Withdraw a pending approval (its link stops working) |
 | GET | `/v1/mailboxes/microsoft` | Microsoft 365 connection status |
-| POST | `/v1/mailboxes/microsoft/connect` | Get the Microsoft sign-in URL (`files: true` adds SharePoint access) |
+| POST | `/v1/mailboxes/microsoft/connect` | Get the Microsoft sign-in URL (`files: true` adds SharePoint access; `mailbox` connects an additional mailbox) |
 | GET | `/v1/mailboxes/microsoft/messages?since=YYYY-MM-DD&max=50&only_bills=true` | List Inbox emails |
 | GET | `/v1/mailboxes/microsoft/messages/{id}` | One email, parsed |
 | POST | `/v1/files` | Upload to a SharePoint folder link, or to OneDrive, under `path` |
@@ -82,7 +86,7 @@ npm install
 npm run tenant:add -- --id saas-recon --name "SaaS Recon" --from finance-bot@example.com
 #   prints the API key and webhook secret once
 npm start            # http://localhost:4000 (PORT, PUBLIC_URL, DATA_DIR, TENANTS_FILE)
-npm test             # 30 tests: packages and the API end to end, no network
+npm test             # 38 tests: packages and the API end to end, no network
 npm run typecheck
 npm run openapi      # writes openapi.json
 ```
@@ -133,7 +137,8 @@ Apps keep their own business data and rules: invoices, owners, statuses and audi
 
 - Postgres store and a job queue. The JSON file store suits one server process only.
 - Per-tenant rate limits on the API itself. Code sending is already limited: one code per minute per item, five per hour per address.
-- Scanning a mailbox by document type in one call (`mailbox`, `since`, `document_types` → a background job), and more than one mailbox per tenant. Today the caller fetches emails and sends them to `/v1/extract/documents`. See [docs/document-type-scanning.md](docs/document-type-scanning.md).
+- Shared mailboxes that nobody signs in to. A mailbox is connected by signing in as it (delegated `Mail.Read`).
+- Remembering, between scans, which emails were already read. Scanning the same dates again reads them again.
 - Password-protected PDFs (common for bank statements) are not unlocked; the service has no way to take a password yet.
 - Gmail mailbox support. SaaS-Recon removed it, so it is not ported.
 - An admin UI for tenants. For now use `npm run tenant:add` (and `--rotate-key`).
